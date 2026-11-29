@@ -179,7 +179,27 @@ class DirectOutputs:
                 if getattr(getattr(entities.get(choice["entity_id"]), "platform", None), "platform_name", "") != "androidtv_remote"]
 
     async def call(self, action, target, **data):
-        await self.hass.services.async_call("media_player", action, {"entity_id": [target], **data}, blocking=True)
+        if action in ("play_media", "media_play", "media_pause", "media_play_pause", "media_stop",
+                      "media_seek", "clear_playlist") and self.is_heos(target):
+            # HEOS group transport belongs to its leader. Sending play_url to
+            # a member can start a separate local stream, while our monitor
+            # observes the leader's unrelated/stopped transport instead.
+            target = self.heos_leader(target)
+        try:
+            await self.hass.services.async_call("media_player", action, {"entity_id": [target], **data}, blocking=True)
+        except Exception as err:
+            cause = err
+            while cause is not None:
+                error_id = getattr(cause, "error_id", None)
+                if error_id is not None and self.is_heos(target):
+                    # HEOS Link returns code 4 when its active source (e.g.
+                    # Spotify Connect) has no normal queue to clear.
+                    if action == "clear_playlist" and error_id == 4:
+                        return
+                    text = getattr(cause, "error_text", "Команда отклонена")
+                    raise OutputRequestError(f"HEOS: {text} (код {error_id}, {action})") from err
+                cause = cause.__cause__
+            raise
 
     def matches(self, route, state):
         if self.is_heos(route.entity_id) and state is self.hass.states.get(route.entity_id):
@@ -355,12 +375,13 @@ class DirectOutputs:
             state = route.transport_state
         attrs = state.attributes if state else {}
         pending = route.active and not route.observed and time.monotonic() - route.started_at <= 30
-        track = route.current if owned or pending else None
+        track = route.current if owned or pending or route.error else None
         error = route.error
         if route.active and not route.observed and time.monotonic() - route.started_at > 30:
             error = error or "Получатель не подтвердил поток. Проверьте поддержку воспроизведения и состояние устройства"
         return {**row, "state": "buffering" if pending and not owned else state.state if state else "unavailable", "direct_output": True,
                 "transport_polling": self.is_heos(route.entity_id),
+                "transport_entity": self.heos_leader(route.entity_id) if self.is_heos(route.entity_id) else route.entity_id,
                 "output_entity": route.entity_id, "input_source": route.source,
                 "source_list": list(dict.fromkeys([*getattr(self.station_entity(station), "source_list", []), route.source])),
                 "title": (track or {}).get("title") or attrs.get("media_title"),

@@ -328,6 +328,70 @@ class DirectOutputTest(unittest.IsolatedAsyncioTestCase):
         await self.outputs.playlist("one",self.tracks,0)
         self.assertEqual(self.helper.calls[-2][1],"clear_playlist")
         self.assertEqual(self.helper.calls[-2][2]["entity_id"],[leader.entity_id])
+        self.assertEqual(self.helper.calls[-1][2]["entity_id"],[leader.entity_id])
+
+    async def test_heos_member_commands_follow_new_leader_but_volume_stays_selected(self):
+        receiver=NS(entity_id="media_player.receiver",platform=NS(platform_name="heos"))
+        denon=NS(entity_id="media_player.denon",platform=NS(platform_name="heos"))
+        hs2=NS(entity_id="media_player.hs2",platform=NS(platform_name="heos"))
+        self.hass.data["entity_components"]["media_player"].entities.extend([receiver,denon,hs2])
+        await self.select()
+        self.helper.states[receiver.entity_id]=NS(state='idle',attributes={'group_members':[denon.entity_id,receiver.entity_id]})
+        await self.outputs.playlist('one',self.tracks,0)
+        self.assertEqual([c[2]['entity_id'] for c in self.helper.calls[-2:]],[['media_player.denon'],['media_player.denon']])
+        self.helper.states[receiver.entity_id]=NS(state='playing',attributes={'group_members':[hs2.entity_id,receiver.entity_id]})
+        for action in ['pause','play','seek','mute','volume_set','stop']:
+            await self.outputs.command('one',action,{'position':20,'level':.3})
+        self.assertEqual([c[2]['entity_id'] for c in self.helper.calls[-6:]],
+                         [[hs2.entity_id],[hs2.entity_id],[hs2.entity_id],[receiver.entity_id],[receiver.entity_id],[hs2.entity_id]])
+        self.assertEqual(self.outputs.project('one',{})['transport_entity'],hs2.entity_id)
+
+    async def test_early_stop_retains_last_track_title_with_error(self):
+        await self.select()
+        await self.outputs.playlist('one',self.tracks,0)
+        await self.event(self.state('', 'idle'),self.state(pos=12))
+        await self.event(self.state(pos=14),self.state('', 'idle'))
+        projected=self.outputs.project('one',{})
+        self.assertEqual(projected['title'],'Track 1')
+        self.assertIn('до конца',projected['output_error'])
+        self.assertEqual(projected['media_id'],'')
+
+    async def test_heos_missing_queue_after_spotify_does_not_block_playback(self):
+        receiver=NS(entity_id='media_player.receiver',platform=NS(platform_name='heos'))
+        self.hass.data['entity_components']['media_player'].entities.append(receiver)
+        await self.select()
+        calls=[]
+        class HeosError(RuntimeError):
+            error_id=4
+            error_text='Requested data not available'
+        async def call(domain,action,data,**kwargs):
+            calls.append((action,data))
+            if action=='clear_playlist':
+                try:raise HeosError('no queue')
+                except HeosError as cause:raise RuntimeError('Unable to clear playlist') from cause
+        self.hass.services.async_call=call
+        await self.outputs.playlist('one',self.tracks,0)
+        self.assertEqual([a for a,d in calls],['clear_playlist','play_media'])
+        self.assertTrue(self.outputs.routes['one'].active)
+        async def rejected(domain,action,data,**kwargs):raise HeosError('not available')
+        self.hass.services.async_call=rejected
+        with self.assertRaisesRegex(RuntimeError,'HEOS:.*код 4, media_pause'):
+            await self.outputs.command('one','pause',{})
+
+    async def test_heos_queue_errors_other_than_missing_data_are_not_ignored(self):
+        receiver=NS(entity_id='media_player.receiver',platform=NS(platform_name='heos'))
+        self.hass.data['entity_components']['media_player'].entities.append(receiver)
+        await self.select()
+        class HeosError(RuntimeError):
+            error_id=9
+            error_text='Out of range'
+        actions=[]
+        async def rejected(domain,action,data,**kwargs):actions.append(action);raise HeosError('bad command')
+        self.hass.services.async_call=rejected
+        with self.assertRaisesRegex(RuntimeError,'HEOS:.*код 9, clear_playlist'):
+            await self.outputs.playlist('one',self.tracks,0)
+        self.assertEqual(actions,['clear_playlist'])
+        self.assertFalse(self.outputs.routes['one'].active)
 
     async def test_removed_direct_route_never_falls_back_to_audible_station(self):
         await self.select()
