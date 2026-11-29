@@ -517,6 +517,8 @@ class OutputsView(_BaseView):
             station = str(request.query.get("station", ""))
             route = service.outputs.routes.get(station)
             return _json({"sources": service.outputs.choices(station),
+                          "direct_only": [item["source"] for item in service.outputs.choices(station)
+                                          if service.outputs.is_heos(item["entity_id"])],
                           "native_sources": service.outputs.station_entity(station).source_list, "direct": bool(route),
                           "source": route.source if route else None})
         except Exception as err:

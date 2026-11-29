@@ -48,6 +48,21 @@ class DirectOutputs:
         self._locks = {}
         self._closed = False
         self._polling_heos = False
+        self.preference_store = None
+
+    async def save_preferences(self):
+        if self.preference_store:
+            await self.preference_store.async_save({station: {"source": route.source, "entity_id": route.entity_id}
+                for station, route in self.routes.items()})
+
+    def restore_preferences(self, saved):
+        if not isinstance(saved, dict):
+            return
+        for station, item in saved.items():
+            if (isinstance(station, str) and station.startswith("media_player.") and isinstance(item, dict)
+                    and isinstance(item.get("source"), str) and isinstance(item.get("entity_id"), str)
+                    and item["entity_id"].startswith("media_player.") and item["entity_id"] != station):
+                self.routes[station] = Output(station, item["source"], item["entity_id"])
 
     def receiver_entity(self, entity_id):
         component = self.hass.data.get("entity_components", {}).get("media_player")
@@ -176,6 +191,10 @@ class DirectOutputs:
             entity = self.station_entity(station)
             sources = getattr(entity, "source_list", None) or []
             receivers = {choice["source"]: choice["entity_id"] for choice in self.choices(station)}
+            # HEOS native mirroring uses the Station clock and suppresses track
+            # metadata. Always use our receiver-owned queue from this panel.
+            if source in receivers and self.is_heos(receivers[source]):
+                direct = True
             if source not in sources and not (direct and source in receivers):
                 raise OutputRequestError("Источник отсутствует в списке выбранной Станции")
             current = self.routes.get(station)
@@ -186,7 +205,7 @@ class DirectOutputs:
                     raise OutputRequestError("Внешний плеер недоступен")
                 if receiver == station or any(r.entity_id == receiver and s != station for s, r in self.routes.items()):
                     raise OutputRequestError("Этот внешний плеер уже выбран у другой Станции")
-                if current and current.entity_id == receiver:
+                if current and current.entity_id == receiver and not entity.sync_enabled:
                     self.verify(current)
                     return
                 station_state = self.hass.states.get(station)
@@ -212,6 +231,7 @@ class DirectOutputs:
                     raise OutputRequestError("Выберите медиаполучатель Cast/DLNA/HEOS, а не пульт Android TV")
                 await self.release(station, stop=True)
                 await self.call("select_source", station, source=source)
+            await self.save_preferences()
 
     async def release(self, station, stop=False):
         route = self.routes.get(station)
@@ -230,7 +250,8 @@ class DirectOutputs:
         entity = self.station_entity(route.station)
         if entity.sync_enabled:
             route.active = False
-            raise YandexMusicError("Включена штатная синхронизация YandexStation. Выберите прямой source заново")
+            route.error = "Включена штатная синхронизация YandexStation. Выберите внешний выход заново в этой панели"
+            raise OutputRequestError(route.error)
 
     async def play(self, route, tracks, index, radio=False):
         self.verify(route)

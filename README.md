@@ -76,7 +76,7 @@ HACS устанавливает релизы из GitHub. GitVerse содерж�
 
 ```sh
 curl -fL https://raw.githubusercontent.com/Lepi4/Ya-music-HA/main/scripts/install.py -o /tmp/install-ym.py
-python3 /tmp/install-ym.py --config /config --version v0.4.4
+python3 /tmp/install-ym.py --config /config --version v0.4.5
 ha core restart
 ```
 
@@ -90,12 +90,12 @@ ha core restart
 
 ```sh
 YM_SRC=$(mktemp -d)
-git clone --depth 1 --branch v0.4.4 https://gitverse.ru/Lepi4/Ya-music-HA.git "$YM_SRC"
-python3 "$YM_SRC/scripts/install.py" --config /config --archive-url "file://$YM_SRC/release/0.4.4/yandex_music_chaos.zip"
+git clone --depth 1 --branch v0.4.5 https://gitverse.ru/Lepi4/Ya-music-HA.git "$YM_SRC"
+python3 "$YM_SRC/scripts/install.py" --config /config --archive-url "file://$YM_SRC/release/0.4.5/yandex_music_chaos.zip"
 ha core restart
 ```
 
-Архив и контрольная сумма находятся в [`release/0.4.4/`](release/0.4.4/).
+Архив и контрольная сумма находятся в [`release/0.4.5/`](release/0.4.5/).
 При ручной установке скопируйте `custom_components/yandex_music_chaos` в
 `config/custom_components/`, перезапустите HA и добавьте интеграцию через настройки.
 
@@ -133,8 +133,9 @@ ha core restart
 
 Штатная переадресация YandexStation для выбранной Станции отключается публичной
 командой выбора источника «Станция». Файлы YandexStation не изменяются.
-Возврат: снимите галочку и выберите обычный источник. Прямой режим и его очереди
-сбрасываются при перезапуске HA; повторный запуск музыки выполняется вручную.
+Для HEOS прямой режим включается автоматически независимо от галочки. Для других
+выходов штатный режим можно выбрать, сняв галочку. Выбранный прямой выход сохраняется
+при перезапуске HA; воспроизведение после перезапуска самостоятельно не запускается.
 
 Получатель должен сообщать HA идентификатор воспроизводимого потока, позицию и
 состояние окончания. Если он этого не делает, автоматическое продолжение не

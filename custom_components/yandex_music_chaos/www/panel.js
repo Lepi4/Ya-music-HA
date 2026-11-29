@@ -1,6 +1,6 @@
 // hass.callApi already prefixes /api/.
 const API = "yandex_music_chaos/v1";
-const PANEL_VERSION = "0.4.4";
+const PANEL_VERSION = "0.4.5";
 
 class YandexMusicChaosPanel extends HTMLElement {
   constructor() {
@@ -649,7 +649,7 @@ class YandexMusicChaosPanel extends HTMLElement {
       const data = await this.api(`/outputs?station=${encodeURIComponent(id)}`);
       if (id !== this._selectedPlayerId) return;
       this._directChoices = (data.sources || []).map(item=>item.source);
-      this._nativeChoices = data.native_sources || player.source_list || [];
+      this._nativeChoices = [...new Set([...(data.native_sources || player.source_list || []), ...(data.direct_only || [])])];
       this.renderInputSources();
     } catch (error) { this.querySelector("#ym-input-source-error").textContent = error.message || error.error || "Не удалось загрузить источники"; }
   }
@@ -669,15 +669,11 @@ class YandexMusicChaosPanel extends HTMLElement {
     this.querySelectorAll("[data-input-source]").forEach(button => { button.disabled = true; });
     this.updateNowPlaying();
     try {
-      if (this.querySelector('#ym-direct-output').checked || this.activePlayer()?.direct_output) {
+      {
         const data = await this.api('/outputs', {method:'POST',body:{entity_id:id,source,direct:this.querySelector('#ym-direct-output').checked}});
         this._players = data.players;
         this._sourceInfo.delete(id);
         await this.refreshPlayers();
-      } else {
-        if (this._radioSessions[id]) await this.radioControl("detach", id);
-        await this.media("select_source", {entity_id:[id], source});
-        await this.hydrateSource(id, true);
       }
       this.querySelector("#ym-input-source-dialog").close();
       this.notice(`Источник: ${this.sourceName(source)}`);

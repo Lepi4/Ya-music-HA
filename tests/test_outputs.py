@@ -203,11 +203,42 @@ class DirectOutputTest(unittest.IsolatedAsyncioTestCase):
         self.helper.states[heos.entity_id] = self.state("", "paused")
         self.assertIn({"source": heos.entity_id, "entity_id": heos.entity_id}, self.outputs.choices("one"))
         with patch.dict(sys.modules, {self.dependency.__name__:self.dependency}):
-            await self.outputs.select("one", heos.entity_id, True)
+            await self.outputs.select("one", heos.entity_id, False)
         await self.outputs.playlist("one", self.tracks, 0)
         self.assertEqual(self.helper.calls[-2][1], "clear_playlist")
         self.assertEqual(self.helper.calls[-1][2]["entity_id"], [heos.entity_id])
         self.assertEqual(self.helper.calls[-1][2]["media_content_id"], "https://cdn.example/1.mp3")
+
+    async def test_reselect_same_receiver_repairs_native_sync_conflict(self):
+        await self.select()
+        route=self.outputs.routes['one']
+        self.station.sync_enabled=True
+        original=self.hass.services.async_call
+        async def call(domain,action,data,**kwargs):
+            await original(domain,action,data,**kwargs)
+            if action=='select_source' and data.get('source')=='Station':self.station.sync_enabled=False
+        self.hass.services.async_call=call
+        with patch.dict(sys.modules,{self.dependency.__name__:self.dependency}):
+            await self.outputs.select('one','External',True)
+        self.assertFalse(self.station.sync_enabled)
+        self.assertIsNot(self.outputs.routes['one'],route)
+        await self.outputs.playlist('one',self.tracks,0)
+        self.assertEqual(self.helper.calls[-1][1],'play_media')
+
+    async def test_preferences_restore_output_only_without_starting_audio(self):
+        writes=[]
+        async def save(data):writes.append(data)
+        self.outputs.preference_store=NS(async_save=save)
+        await self.select()
+        saved={'media_player.one':writes[-1]['one']}
+        restored=type(self.outputs)(self.service)
+        restored.restore_preferences(saved)
+        self.assertEqual(restored.routes['media_player.one'].entity_id,'media_player.receiver')
+        self.assertFalse(restored.routes['media_player.one'].active)
+        self.assertEqual(restored.routes['media_player.one'].tracks,[])
+        self.assertEqual(self.helper.calls,[])
+        restored.restore_preferences({'invalid':None,'media_player.a':{'source':'x','entity_id':'script.stop'}})
+        self.assertEqual(list(restored.routes),['media_player.one'])
 
     async def test_failed_station_pause_keeps_route_unchanged(self):
         await self.select()

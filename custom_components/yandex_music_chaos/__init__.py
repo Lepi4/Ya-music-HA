@@ -8,6 +8,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.const import EVENT_STATE_CHANGED
 from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.storage import Store
 from homeassistant.components import frontend
 from homeassistant.components.http import StaticPathConfig
 
@@ -42,6 +43,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     service = YandexMusicService(hass, source_entity)
     service.radio = RadioController(service)
     service.outputs = DirectOutputs(service)
+    service.outputs.preference_store = Store(hass, 1, f"{DOMAIN}.outputs")
+    service.outputs.restore_preferences(await service.outputs.preference_store.async_load())
     entry.async_on_unload(hass.bus.async_listen(EVENT_STATE_CHANGED, service.radio.handle_event))
     entry.async_on_unload(hass.bus.async_listen(EVENT_STATE_CHANGED, service.outputs.handle_event))
     entry.async_on_unload(async_track_time_interval(hass, service.radio.retry_waiting, timedelta(seconds=10)))
@@ -74,7 +77,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             "_panel_custom": {
                 "name": "yandex-music-chaos-panel",
                 "embed_iframe": False,
-                "module_url": f"{STATIC_PREFIX}/panel.js?v=0.4.4",
+                "module_url": f"{STATIC_PREFIX}/panel.js?v=0.4.5",
             },
             "entry_id": entry.entry_id,
         },
