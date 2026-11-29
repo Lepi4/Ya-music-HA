@@ -433,10 +433,16 @@ try {
     await page.locator('[data-action="genre-wave"]').click();
     await page.waitForTimeout(60);
     assert.deepEqual(calls.findLast(c=>c.path.endsWith('/radio')).body,{entity_id:'media_player.two',by_current:true,mode:'genre'});
+    await page.locator('[data-action="input-source"]').click();
+    await page.locator('#ym-direct-output').check();
+    await page.locator('#ym-input-source-dialog [data-action="close-dialog"]').click();
     await page.locator('[data-cmd="stop"]').click();
     await page.waitForTimeout(60);
     assert.equal(calls.findLast(c=>c.path.endsWith('/outputs/command')).body.action,'stop');
     assert.match(await page.locator('#ym-input-source-name').textContent(),/Station/);
+    await page.locator('[data-action="input-source"]').click();
+    assert.equal(await page.locator('#ym-direct-output').isChecked(),true,'Stop must preserve the checkbox preference independently of the selected output');
+    await page.locator('#ym-input-source-dialog [data-action="close-dialog"]').click();
     await page.locator('[data-section="home"]').click();
     await page.locator('#ym-recommendations h2').waitFor();
     assert.ok(!(await page.locator('[data-station="media_player.two"]').getAttribute('class')).includes('playing'));

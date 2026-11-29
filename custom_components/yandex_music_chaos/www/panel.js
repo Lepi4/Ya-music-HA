@@ -6,6 +6,7 @@ class YandexMusicChaosPanel extends HTMLElement {
   constructor() {
     super();
     this.attachShadow({mode: "open"});
+    this._directPreferences = new Map();
   }
 
   querySelector(selector) { return this.shadowRoot.querySelector(selector); }
@@ -645,7 +646,12 @@ class YandexMusicChaosPanel extends HTMLElement {
       await this.hydrateSource(id);
       if (id !== this._selectedPlayerId) return;
       const player = this.activePlayer();
-      this.querySelector('#ym-direct-output').checked = !!player.direct_output;
+      let directPreference = this._directPreferences.get(id);
+      try { directPreference = localStorage.getItem(`ym-chaos.direct-mode.${id}`) ?? directPreference; } catch (_) {}
+      this.querySelector('#ym-direct-output').checked = directPreference === null || directPreference === undefined
+        ? !!player.direct_output : directPreference === 'true';
+      this._directPreferences.set(id, String(this.querySelector('#ym-direct-output').checked));
+      try { localStorage.setItem(`ym-chaos.direct-mode.${id}`, String(this.querySelector('#ym-direct-output').checked)); } catch (_) {}
       const data = await this.api(`/outputs?station=${encodeURIComponent(id)}`);
       if (id !== this._selectedPlayerId) return;
       this._directChoices = (data.sources || []).map(item=>item.source);
@@ -900,7 +906,11 @@ class YandexMusicChaosPanel extends HTMLElement {
   }
 
   onChange(event) {
-    if (event.target.id === 'ym-direct-output') this.renderInputSources();
+    if (event.target.id === 'ym-direct-output') {
+      this._directPreferences.set(this._inputSourceContext, String(event.target.checked));
+      try { localStorage.setItem(`ym-chaos.direct-mode.${this._inputSourceContext}`, String(event.target.checked)); } catch (_) {}
+      this.renderInputSources();
+    }
     if (event.target.id === "ym-volume") this.command("volume_set", {level:Number(event.target.value)});
     if (event.target.id === "ym-seek" && !event.target.disabled) this.command("seek", {position:Number(event.target.value)});
   }
