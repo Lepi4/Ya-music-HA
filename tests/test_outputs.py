@@ -45,6 +45,7 @@ class DirectOutputTest(unittest.IsolatedAsyncioTestCase):
             self.urls.append(ident)
             return f"https://cdn.example/{ident}.mp3"
         self.service.direct_url = url
+        self.service.local_stream_url = lambda ident: f"https://cdn.example/{ident}.mp3"
         dependency = ModuleType("custom_components.yandex_station.core.yandex_station")
         dependency.SOURCE_STATION = "Station"
         self.dependency = dependency

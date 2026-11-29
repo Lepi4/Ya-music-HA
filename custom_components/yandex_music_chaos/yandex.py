@@ -628,3 +628,9 @@ class YandexMusicService:
         )
         origin = str(configured or base_url).rstrip("/")
         return f"{origin}{API_PREFIX}/stream/{track_id}?key={self.playback_key()}"
+
+    def local_stream_url(self, track_id: str) -> str:
+        from homeassistant.helpers.network import get_url
+
+        origin = get_url(self.hass, allow_external=False, allow_cloud=False).rstrip("/")
+        return f"{origin}{API_PREFIX}/stream/{track_id}.mp3?key={self.playback_key()}&relay=mp3"

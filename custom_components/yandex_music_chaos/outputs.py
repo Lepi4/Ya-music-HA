@@ -259,6 +259,8 @@ class DirectOutputs:
         # leave the current stream alone. MP3 is the broadly supported fallback.
         track = tracks[index]
         url = await self.service.direct_url(str(track["id"]), prefer_mp3=True)
+        if self.is_heos(route.entity_id):
+            url = self.service.local_stream_url(str(track["id"]))
         self.verify(route)
         previous = (route.tracks, route.index, route.radio, route.url, route.observed, route.active, route.transport_state)
         route.tracks, route.index, route.radio, route.url = tracks, index, radio, url
@@ -400,6 +402,8 @@ class DirectOutputs:
                 ended = ended and duration > 0 and position(old) >= duration - 3
                 if not ended:
                     route.active = False
+                    if new.state == "idle" and old and self.matches(route, old) and duration > 0:
+                        route.error = "HEOS остановил поток до конца трека. Повторите запуск и проверьте доступность аудио"
                     if route.radio:
                         await self.service.radio.control(station, "detach")
                     return

@@ -588,13 +588,24 @@ class StreamView(HomeAssistantView):
         if not service or not key or request.query.get("key") != key:
             return web.Response(status=401, text="invalid playback key")
         try:
-            direct = await service.direct_url(track_id)
+            relay = request.query.get("relay") == "mp3"
+            if relay and track_id.endswith(".mp3"):
+                track_id = track_id[:-4]
+            direct = await service.direct_url(track_id, prefer_mp3=relay)
+            if relay:
+                from homeassistant.helpers.aiohttp_client import async_get_clientsession
+                from .relay import relay_audio
+
+                return await relay_audio(request, direct, async_get_clientsession(hass))
             raise web.HTTPFound(direct)
         except web.HTTPException:
             raise
         except Exception as err:
             _LOGGER.warning("Could not resolve stream %s: %s", track_id, err)
             return web.Response(status=404, text="stream unavailable")
+
+    async def head(self, request: web.Request, track_id: str):
+        return await self.get(request, track_id)
 
 
 def register_views(hass: HomeAssistant, service: YandexMusicService) -> None:
