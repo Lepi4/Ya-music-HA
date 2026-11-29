@@ -49,6 +49,9 @@ class DirectOutputTest(unittest.IsolatedAsyncioTestCase):
         dependency = ModuleType("custom_components.yandex_station.core.yandex_station")
         dependency.SOURCE_STATION = "Station"
         self.dependency = dependency
+        dependency_patch=patch.dict(sys.modules,{dependency.__name__:dependency})
+        dependency_patch.start()
+        self.addCleanup(dependency_patch.stop)
         self.tracks = [{"id":str(i),"duration":60,"title":f"Track {i}","artists":"Artist"} for i in range(1,4)]
 
     async def select(self):
@@ -135,7 +138,8 @@ class DirectOutputTest(unittest.IsolatedAsyncioTestCase):
         await self.event(self.state("","idle"),self.state())
         await self.outputs.command("one","stop",{})
         await self.event(self.state(pos=60),self.state("","idle"))
-        self.assertEqual(self.helper.calls[-1][1],"media_stop")
+        self.assertEqual([c[1] for c in self.helper.calls[-2:]],["media_stop","select_source"])
+        self.assertNotIn('one',self.outputs.routes)
         self.assertEqual(len([c for c in self.helper.calls if c[1]=="play_media"]),2)
 
     async def test_controls_use_actual_receiver_and_do_not_touch_station(self):
@@ -342,9 +346,9 @@ class DirectOutputTest(unittest.IsolatedAsyncioTestCase):
         self.helper.states[receiver.entity_id]=NS(state='playing',attributes={'group_members':[hs2.entity_id,receiver.entity_id]})
         for action in ['pause','play','seek','mute','volume_set','stop']:
             await self.outputs.command('one',action,{'position':20,'level':.3})
-        self.assertEqual([c[2]['entity_id'] for c in self.helper.calls[-6:]],
-                         [[hs2.entity_id],[hs2.entity_id],[hs2.entity_id],[receiver.entity_id],[receiver.entity_id],[hs2.entity_id]])
-        self.assertEqual(self.outputs.project('one',{})['transport_entity'],hs2.entity_id)
+        self.assertEqual([c[2]['entity_id'] for c in self.helper.calls[-7:]],
+                         [[hs2.entity_id],[hs2.entity_id],[hs2.entity_id],[receiver.entity_id],[receiver.entity_id],[hs2.entity_id],['one']])
+        self.assertNotIn('one',self.outputs.routes)
 
     async def test_early_stop_retains_last_track_title_with_error(self):
         await self.select()
@@ -417,7 +421,7 @@ class DirectOutputTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.helper.calls),1)
         self.assertEqual(self.outputs.routes,{})
 
-    async def test_receiver_progress_uses_its_own_timestamp_and_stop_resumes_safely(self):
+    async def test_receiver_progress_uses_its_own_timestamp_and_stop_releases_output(self):
         await self.select()
         await self.outputs.playlist("one",self.tracks,0)
         state=self.state(pos=4)
@@ -427,8 +431,38 @@ class DirectOutputTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(row["position"],9)
         self.assertLess(row["position"],10)
         await self.outputs.command("one","stop",{})
-        await self.outputs.command("one","play",{})
-        self.assertTrue(self.outputs.routes["one"].active)
+        self.assertNotIn('one',self.outputs.routes)
+        with self.assertRaisesRegex(RuntimeError,'Прямой внешний source не выбран'):
+            await self.outputs.command("one","play",{})
+
+    async def test_stop_radio_returns_station_and_saves_cleared_preference_without_playing(self):
+        await self.select()
+        await self.radio.start('one','user:onyourwave')
+        writes=[]
+        async def save(data):writes.append(data)
+        self.outputs.preference_store=NS(async_save=save)
+        self.helper.calls.clear()
+        await self.outputs.command('one','stop',{})
+        self.assertNotIn('one',self.outputs.routes)
+        self.assertNotIn('one',self.radio.sessions)
+        self.assertEqual(writes,[{}])
+        self.assertEqual([c[1] for c in self.helper.calls],['media_stop','select_source'])
+        self.assertEqual(self.helper.calls[-1][2],{'entity_id':['one'],'source':'Station'})
+        await self.event(self.state(pos=60),self.state('', 'idle'))
+        self.assertNotIn('play_media',[c[1] for c in self.helper.calls])
+
+    async def test_native_stop_returns_station_without_direct_route(self):
+        await self.outputs.command('one','stop',{})
+        self.assertEqual([c[1] for c in self.helper.calls],['media_stop','select_source'])
+        self.assertTrue(all(c[2]['entity_id']==['one'] for c in self.helper.calls))
+
+    async def test_stop_failure_does_not_pretend_source_was_reset(self):
+        await self.select()
+        self.helper.fail_play=True
+        with self.assertRaisesRegex(RuntimeError,'offline'):
+            await self.outputs.command('one','stop',{})
+        self.assertIn('one',self.outputs.routes)
+        self.assertEqual(self.helper.calls,[])
 
 
 if __name__ == "__main__":

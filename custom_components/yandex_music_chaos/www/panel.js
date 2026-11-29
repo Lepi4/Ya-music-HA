@@ -1,6 +1,6 @@
 // hass.callApi already prefixes /api/.
 const API = "yandex_music_chaos/v1";
-const PANEL_VERSION = "0.4.6";
+const PANEL_VERSION = "0.4.7";
 
 class YandexMusicChaosPanel extends HTMLElement {
   constructor() {
@@ -719,6 +719,14 @@ class YandexMusicChaosPanel extends HTMLElement {
     if (!player || ["unavailable", "unknown"].includes(player.state)) return;
     this.clearError();
     try {
+      if (action === "stop") {
+        await this.api('/outputs/command',{method:'POST',body:{entity_id:player.entity_id,action}});
+        this._stationQueues.delete(player.entity_id);
+        delete this._radioSessions[player.entity_id];
+        this._sourceInfo.delete(player.entity_id);
+        await this.refreshPlayers();
+        return;
+      }
       if (player.direct_output) {
         await this.api('/outputs/command',{method:'POST',body:{entity_id:player.entity_id,action,
           ...extra,muted:!player.muted}});

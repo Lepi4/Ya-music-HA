@@ -352,7 +352,12 @@ class RadioControlView(_BaseView):
                 return _json({"error": "Неизвестная команда волны"}, 400)
             index = int(body.get("index", -1)) if action == "select" else None
             service = self.service(request)
-            handled = await service.radio.control(str(body.get("entity_id", "")), action, index)
+            entity_id = str(body.get("entity_id", ""))
+            if action == "stop":
+                await service.outputs.stop(entity_id)
+                handled = True
+            else:
+                handled = await service.radio.control(entity_id, action, index)
             return _json({"handled": handled, "radio": service.radio.snapshot()})
         except Exception as err:
             return self.error(err)
@@ -453,6 +458,14 @@ class CommandView(_BaseView):
             body = await request.json()
             action = str(body.get("action", ""))
             targets = _targets(hass, body.get("targets"))
+            if action == "stop":
+                stations = {p["entity_id"] for p in _players(hass, service) if p["is_yandex_station"]}
+                for target in targets:
+                    if target in stations:
+                        await service.outputs.stop(target)
+                    else:
+                        await _call_media(hass, "media_stop", [target])
+                return _json({"ok": True, "action": action, "players": _players(hass, service)})
             if action in {"next", "previous"} and service.playback.queue:
                 delta = 1 if action == "next" else -1
                 service.playback.index = (service.playback.index + delta) % len(service.playback.queue)

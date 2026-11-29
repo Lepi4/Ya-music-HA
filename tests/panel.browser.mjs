@@ -10,7 +10,7 @@ const live = process.argv.includes('--live');
 const haUrl = process.env.YM_HA_URL || 'http://homeassistant.local:8123';
 const sshTarget = process.env.YM_HA_SSH || 'homeassistant';
 const source = live
-  ? await (await fetch(`${haUrl}/api/yandex_music_chaos/static/panel.js?v=0.4.6`)).text()
+  ? await (await fetch(`${haUrl}/api/yandex_music_chaos/static/panel.js?v=0.4.7`)).text()
   : await readFile(new URL('../custom_components/yandex_music_chaos/www/panel.js', import.meta.url), 'utf8');
 const calls = [];
 const errors = [];
@@ -82,7 +82,15 @@ try {
         }
         return {players};
       }
-      if(path.endsWith('/outputs/command')) return {players,radio:radioSessions};
+      if(path.endsWith('/outputs/command')) {
+        if(body.action==='stop') {
+          directOutputs.delete(body.entity_id);delete radioSessions[body.entity_id];
+          const player=players.find(p=>p.entity_id===body.entity_id);
+          Object.assign(player,{state:'idle',direct_output:false,output_entity:undefined,input_source:'Station'});
+          selectedSources.set(body.entity_id,'Station');
+        }
+        return {players,radio:radioSessions};
+      }
       if(path.endsWith('/playback')) return {players,radio:radioSessions};
       if(path.endsWith('/radio')) {
         radioSessions[body.entity_id] = {active:true,station:body.by_current?'track:12345':'user:onyourwave',tracks:[track,{...track,id:'2'}],index:0};
@@ -146,7 +154,7 @@ try {
   assert.ok(Math.abs(metrics.main.y-metrics.player.bottom)<1);
   assert.ok(metrics.main.bottom>900);
   assert.notEqual(metrics.color,'rgb(0, 0, 0)');
-  assert.equal(metrics.version,'0.4.6');
+  assert.equal(metrics.version,'0.4.7');
   // Wheel events must scroll the actual workspace, including over its sticky player.
   for(const surface of ['.ym-main','.ym-player-area','.ym-sidebar','.ym-card-row']) {
     await page.evaluate(()=>document.querySelector('yandex-music-chaos-panel').querySelector('.ym-workspace').scrollTop=0);
@@ -427,10 +435,11 @@ try {
     assert.deepEqual(calls.findLast(c=>c.path.endsWith('/radio')).body,{entity_id:'media_player.two',by_current:true,mode:'genre'});
     await page.locator('[data-cmd="stop"]').click();
     await page.waitForTimeout(60);
-    assert.equal(calls.findLast(c=>c.path.endsWith('/radio/control')).body.action,'stop');
+    assert.equal(calls.findLast(c=>c.path.endsWith('/outputs/command')).body.action,'stop');
+    assert.match(await page.locator('#ym-input-source-name').textContent(),/Station/);
     await page.locator('[data-section="home"]').click();
     await page.locator('#ym-recommendations h2').waitFor();
-    assert.ok((await page.locator('[data-station="media_player.two"]').getAttribute('class')).includes('playing'));
+    assert.ok(!(await page.locator('[data-station="media_player.two"]').getAttribute('class')).includes('playing'));
     await page.locator('#ym-volume').evaluate(el=>{el.value='0.31';el.dispatchEvent(new Event('change',{bubbles:true}));});
     await page.waitForTimeout(100);
     const cmd=calls.findLast(c=>c.path.endsWith('/volume_set'));

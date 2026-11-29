@@ -329,16 +329,14 @@ class DirectOutputs:
                 raise
 
     async def command(self, station, action, body):
+        if action == "stop":
+            await self.stop(station)
+            return
         route = self.routes.get(station)
         if not route:
             raise YandexMusicError("Прямой внешний source не выбран")
-        if route.radio and action in ("next", "previous", "stop"):
-            if action == "stop":
-                route.active = False
-                await self.service.radio.control(station, "detach")
-                await self.call("media_stop", route.entity_id)
-            else:
-                await self.service.radio.control(station, action)
+        if route.radio and action in ("next", "previous"):
+            await self.service.radio.control(station, action)
             return
         async with self.lock(station):
             if action in ("play", "toggle") and not route.active and route.current:
@@ -364,6 +362,25 @@ class DirectOutputs:
             elif action == "mute":
                 data["is_volume_muted"] = bool(body.get("muted", True))
             await self.call(actions[action], route.entity_id, **data)
+
+    async def stop(self, station):
+        """Stop playback and return this Station to its own speaker, silently."""
+        async with self.lock(station):
+            entity = self.station_entity(station)
+            route = self.routes.get(station)
+            if route:
+                route.active = False  # A late EOF must not restart the queue.
+            await self.service.radio.control(station, "detach")
+            await self.call("media_stop", route.entity_id if route else station)
+            state = self.hass.states.get(station)
+            if route and state and state.state in ("playing", "buffering"):
+                await self.call("media_stop", station)
+            from custom_components.yandex_station.core.yandex_station import SOURCE_STATION
+            await self.call("select_source", station, source=SOURCE_STATION)
+            if entity.sync_enabled:
+                raise OutputRequestError("Не удалось вернуть источник на Станцию")
+            self.routes.pop(station, None)
+            await self.save_preferences()
 
     def project(self, station, row):
         route = self.routes.get(station)
