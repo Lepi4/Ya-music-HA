@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import gc
 import logging
 import secrets
 import time
@@ -11,6 +10,11 @@ from typing import Any, Iterable
 import aiohttp
 from homeassistant.core import HomeAssistant
 from yandex_music import Client
+
+try:
+    from yandex_music.exceptions import UnauthorizedError
+except ImportError:
+    UnauthorizedError = ()
 
 from .const import API_PREFIX, DATA_PLAY_KEY
 from .genres import genre_path
@@ -22,18 +26,25 @@ class YandexMusicError(RuntimeError):
     pass
 
 
-async def music_token_from_x_token(x_token: str) -> str:
+async def music_token_from_x_token(x_token: str, session: aiohttp.ClientSession | None = None) -> str:
     payload = {
         "client_secret": "53bc75238f0c4d08a118e51fe9203300",
         "client_id": "23cabbbdc6cd418abb4b39c32c41195d",
         "grant_type": "x-token",
         "access_token": x_token,
     }
-    async with aiohttp.ClientSession() as session:
+    timeout = aiohttp.ClientTimeout(total=15)
+    if session is not None:
         async with session.post(
-            "https://oauth.mobile.yandex.net/1/token", data=payload
+            "https://oauth.mobile.yandex.net/1/token", data=payload, timeout=timeout
         ) as response:
             data = await response.json(content_type=None)
+    else:
+        async with aiohttp.ClientSession(timeout=timeout) as own_session:
+            async with own_session.post(
+                "https://oauth.mobile.yandex.net/1/token", data=payload
+            ) as response:
+                data = await response.json(content_type=None)
     token = data.get("access_token")
     if not token:
         raise YandexMusicError("Yandex Station did not return a music token")
@@ -76,9 +87,16 @@ async def resolve_music_token(hass: HomeAssistant, source_entity: str) -> str:
     except ImportError:
         YandexStation = None
 
+    try:
+        from homeassistant.helpers.aiohttp_client import async_get_clientsession
+        http_session = async_get_clientsession(hass)
+    except Exception:
+        http_session = None
+
     if YandexStation is not None:
         try:
-            for entity in gc.get_objects():
+            component = hass.data.get("entity_components", {}).get("media_player")
+            for entity in getattr(component, "entities", []):
                 if not isinstance(entity, YandexStation):
                     continue
                 if source_entity and getattr(entity, "entity_id", "") != source_entity:
@@ -91,7 +109,7 @@ async def resolve_music_token(hass: HomeAssistant, source_entity: str) -> str:
                     return str(token)
                 x_token = getattr(session, "x_token", None)
                 if x_token:
-                    token = await music_token_from_x_token(str(x_token))
+                    token = await music_token_from_x_token(str(x_token), session=http_session)
                     try:
                         session.music_token = token
                     except Exception:
@@ -107,7 +125,7 @@ async def resolve_music_token(hass: HomeAssistant, source_entity: str) -> str:
             return token
     x_token = _find_token(station_data, "x_token")
     if x_token:
-        return await music_token_from_x_token(x_token)
+        return await music_token_from_x_token(x_token, session=http_session)
 
     raise YandexMusicError(
         "Не удалось получить music token из Yandex Station. "
@@ -213,6 +231,7 @@ class YandexMusicService:
         self.playback = PlaybackState([], -1)
         self._recommendations_cache: tuple[float, list[dict[str, Any]]] | None = None
         self._recommendations_lock = asyncio.Lock()
+        self._stream_cache: dict[tuple[str, bool], tuple[float, str, str]] = {}
 
     async def client(self) -> Client:
         async with self._client_lock:
@@ -231,9 +250,17 @@ class YandexMusicService:
         async with self._client_lock:
             self._client = None
 
-    async def account(self) -> dict[str, Any]:
+    async def _call_client(self, fn):
         client = await self.client()
-        status = await self.hass.async_add_executor_job(client.account_status)
+        try:
+            return await self.hass.async_add_executor_job(lambda: fn(client))
+        except Exception as err:
+            if UnauthorizedError and isinstance(err, UnauthorizedError):
+                await self.reset_client()
+            raise
+
+    async def account(self) -> dict[str, Any]:
+        status = await self._call_client(lambda c: c.account_status())
         account = getattr(status, "account", None)
         plus = getattr(getattr(status, "plus", None), "has_plus", False)
         return {
@@ -421,9 +448,8 @@ class YandexMusicService:
         return (await self.wave_batch(station, queue))["tracks"]
 
     async def wave_batch(self, station: str = "user:onyourwave", queue: str | None = None) -> dict[str, Any]:
-        client = await self.client()
-        result = await self.hass.async_add_executor_job(
-            lambda: client.rotor_station_tracks(station, settings2=queue is None, queue=queue)
+        result = await self._call_client(
+            lambda c: c.rotor_station_tracks(station, settings2=queue is None, queue=queue)
         )
         sequence = getattr(result, "sequence", []) or []
         return {"tracks": [track for track in (normalize_track(getattr(row, "track", row)) for row in sequence) if track],
@@ -457,8 +483,7 @@ class YandexMusicService:
 
     async def session_new(self, seeds: str | list[str], queue: list[str] | None = None) -> dict[str, Any]:
         """Create the current Rotor session API and return its first batch."""
-        client = await self.client()
-        result = await self.hass.async_add_executor_job(lambda: client.rotor_session_new(
+        result = await self._call_client(lambda c: c.rotor_session_new(
             seeds, queue=queue or [], include_tracks_in_response=True, include_wave_model=True,
             interactive=True, incognito=False,
         ))
@@ -466,8 +491,7 @@ class YandexMusicService:
 
     async def session_tracks(self, session_id: str, queue: list[str]) -> dict[str, Any]:
         """Get the next Rotor session batch using already delivered track IDs."""
-        client = await self.client()
-        result = await self.hass.async_add_executor_job(lambda: client.rotor_session_tracks(
+        result = await self._call_client(lambda c: c.rotor_session_tracks(
             session_id, queue=queue,
         ))
         return self._session_payload(result, session_id)
@@ -595,25 +619,46 @@ class YandexMusicService:
         if not saved:
             raise YandexMusicError("Яндекс Музыка не подтвердила изменение «Мне нравится»")
 
+    async def direct_stream_info(
+        self, track_id: str, prefer_mp3: bool = False, force_refresh: bool = False
+    ) -> tuple[str, str]:
+        key = (str(track_id), bool(prefer_mp3))
+        now = time.monotonic()
+        if not force_refresh:
+            cached = self._stream_cache.get(key)
+            if cached and cached[0] > now:
+                return cached[1], cached[2]
+        else:
+            self._stream_cache.pop(key, None)
+        if len(self._stream_cache) > 64:
+            self._stream_cache = {k: v for k, v in self._stream_cache.items() if v[0] > now}
+
+        def _fetch(c):
+            infos = c.tracks_download_info(track_id, get_direct_links=True)
+            candidates = list(infos or [])
+            if not candidates:
+                raise YandexMusicError("Для трека не получена ссылка на поток")
+            order = {"mp3": 3, "aac": 2, "flac": 1} if prefer_mp3 else {"flac": 3, "aac": 2, "mp3": 1}
+            selected = max(
+                candidates,
+                key=lambda row: (order.get(str(getattr(row, "codec", "")).lower(), 0), int(getattr(row, "bitrate_in_kbps", 0) or 0)),
+            )
+            direct = getattr(selected, "direct_link", None)
+            if not direct:
+                direct = selected.get_direct_link()
+            if not direct:
+                raise YandexMusicError("Для трека не получена ссылка на поток")
+            codec = str(getattr(selected, "codec", "")).lower()
+            mime = {"mp3": "audio/mpeg", "aac": "audio/aac", "mp4": "audio/mp4", "flac": "audio/flac"}.get(codec, "audio/mpeg")
+            return str(direct), mime
+
+        direct, mime = await self._call_client(_fetch)
+        self._stream_cache[key] = (time.monotonic() + 45.0, direct, mime)
+        return direct, mime
+
     async def direct_url(self, track_id: str, prefer_mp3: bool = False) -> str:
-        client = await self.client()
-        infos = await self.hass.async_add_executor_job(
-            lambda: client.tracks_download_info(track_id, get_direct_links=True)
-        )
-        candidates = list(infos or [])
-        if not candidates:
-            raise YandexMusicError("Для трека не получена ссылка на поток")
-        order = {"mp3": 3, "aac": 2, "flac": 1} if prefer_mp3 else {"flac": 3, "aac": 2, "mp3": 1}
-        selected = max(
-            candidates,
-            key=lambda row: (order.get(str(getattr(row, "codec", "")).lower(), 0), int(getattr(row, "bitrate_in_kbps", 0) or 0)),
-        )
-        direct = getattr(selected, "direct_link", None)
-        if not direct:
-            direct = await self.hass.async_add_executor_job(selected.get_direct_link)
-        if not direct:
-            raise YandexMusicError("Для трека не получена ссылка на поток")
-        return str(direct)
+        direct, _ = await self.direct_stream_info(track_id, prefer_mp3=prefer_mp3)
+        return direct
 
     def playback_key(self) -> str:
         key = self.hass.data.get(DATA_PLAY_KEY)
@@ -629,8 +674,9 @@ class YandexMusicService:
         origin = str(configured or base_url).rstrip("/")
         return f"{origin}{API_PREFIX}/stream/{track_id}?key={self.playback_key()}"
 
-    def local_stream_url(self, track_id: str) -> str:
+    def local_stream_url(self, track_id: str, nonce: str | None = None) -> str:
         from homeassistant.helpers.network import get_url
 
         origin = get_url(self.hass, allow_external=False, allow_cloud=False).rstrip("/")
-        return f"{origin}{API_PREFIX}/stream/{track_id}.mp3?key={self.playback_key()}&relay=mp3"
+        n = nonce or secrets.token_hex(4)
+        return f"{origin}{API_PREFIX}/stream/{track_id}.mp3?key={self.playback_key()}&relay=mp3&n={n}"

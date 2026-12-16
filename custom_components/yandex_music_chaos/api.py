@@ -178,10 +178,14 @@ class StatusView(_BaseView):
                 for frame in frames
             ) or "unknown"
             _LOGGER.error("Yandex Music status unavailable (%s) at %s", type(err).__name__, location)
+            try:
+                players = _players(request.app["hass"], service)
+            except Exception:
+                players = []
             return _json({
                 "authorized": False,
                 "account": None,
-                "players": _players(request.app["hass"], service),
+                "players": players,
                 "playback": _playback(service),
                 "error": "Не удалось получить состояние Яндекс Музыки",
             })
@@ -611,12 +615,18 @@ class StreamView(HomeAssistantView):
             relay = request.query.get("relay") == "mp3"
             if relay and track_id.endswith(".mp3"):
                 track_id = track_id[:-4]
-            direct = await service.direct_url(track_id, prefer_mp3=relay)
             if relay:
                 from homeassistant.helpers.aiohttp_client import async_get_clientsession
                 from .relay import relay_audio
 
-                return await relay_audio(request, direct, async_get_clientsession(hass))
+                session = async_get_clientsession(hass)
+                direct, content_type = await service.direct_stream_info(track_id, prefer_mp3=True)
+                res = await relay_audio(request, direct, session, content_type=content_type)
+                if res.status == 502:
+                    direct, content_type = await service.direct_stream_info(track_id, prefer_mp3=True, force_refresh=True)
+                    res = await relay_audio(request, direct, session, content_type=content_type)
+                return res
+            direct, _ = await service.direct_stream_info(track_id, prefer_mp3=False)
             raise web.HTTPFound(direct)
         except web.HTTPException:
             raise

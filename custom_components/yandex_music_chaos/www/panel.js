@@ -85,7 +85,7 @@ class YandexMusicChaosPanel extends HTMLElement {
 </div>
 <dialog id="ym-sources-dialog" class="ym-dialog" aria-labelledby="ym-sources-title"><div class="ym-dialog-head"><h2 id="ym-sources-title">Куда воспроизводить</h2><button class="ym-icon-button" data-action="close-dialog" aria-label="Закрыть">×</button></div><p class="ym-muted">Выберите одну или несколько Яндекс-колонок.</p><div id="ym-source-options"></div><p id="ym-sources-error" class="ym-inline-error" role="alert"></p><div class="ym-dialog-buttons"><button class="ym-secondary" data-action="apply-sources">Выбрать для новой музыки</button><button class="ym-primary" data-action="send-current">Отправить текущий трек</button></div></dialog>
 <dialog id="ym-queue-dialog" class="ym-dialog" aria-labelledby="ym-queue-title"><div class="ym-dialog-head"><h2 id="ym-queue-title">Очередь</h2><button class="ym-icon-button" data-action="close-dialog" aria-label="Закрыть">×</button></div><div id="ym-queue-content"></div></dialog>
-<dialog id="ym-input-source-dialog" class="ym-dialog" aria-labelledby="ym-input-source-title"><div class="ym-dialog-head"><h2 id="ym-input-source-title">Источник воспроизведения</h2><button class="ym-icon-button" data-action="close-dialog" aria-label="Закрыть">×</button></div><p id="ym-input-source-station" class="ym-muted"></p><label class="ym-source-option"><input id="ym-direct-output" type="checkbox"><span><strong>Прямое воспроизведение на внешний source</strong><small>Без обрезания по таймеру Станции. Перед включением остановите музыку на Станции и получателе. Режим действует до перезапуска HA.</small></span></label><div id="ym-input-source-options"></div><p id="ym-input-source-error" class="ym-inline-error" role="alert"></p></dialog>
+<dialog id="ym-input-source-dialog" class="ym-dialog" aria-labelledby="ym-input-source-title"><div class="ym-dialog-head"><h2 id="ym-input-source-title">Источник воспроизведения</h2><button class="ym-icon-button" data-action="close-dialog" aria-label="Закрыть">×</button></div><p id="ym-input-source-station" class="ym-muted"></p><label class="ym-source-option"><input id="ym-direct-output" type="checkbox"><span><strong>Прямое воспроизведение на внешний source</strong><small>Без обрезания по таймеру Станции. Перед включением остановите музыку на Станции и получателе. Режим сохраняется после перезапуска HA.</small></span></label><div id="ym-input-source-options"></div><p id="ym-input-source-error" class="ym-inline-error" role="alert"></p></dialog>
 `;
     this.shadowRoot.addEventListener("click", (event) => this.onClick(event));
     this.shadowRoot.addEventListener("pointerdown", event => {
@@ -734,8 +734,9 @@ class YandexMusicChaosPanel extends HTMLElement {
         return;
       }
       if (player.direct_output) {
-        await this.api('/outputs/command',{method:'POST',body:{entity_id:player.entity_id,action,
-          ...extra,muted:!player.muted}});
+        const payload = {entity_id:player.entity_id,action,...extra};
+        if (action === "mute") payload.muted = !player.muted;
+        await this.api('/outputs/command',{method:'POST',body:payload});
         await this.refreshPlayers();
         return;
       }

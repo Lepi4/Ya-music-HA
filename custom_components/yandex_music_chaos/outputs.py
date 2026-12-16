@@ -4,13 +4,18 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import html
 from ipaddress import ip_address
+import logging
 import time
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 from xml.etree import ElementTree
 
 from .radio import position
 from .yandex import YandexMusicError
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class OutputRequestError(YandexMusicError):
@@ -34,6 +39,9 @@ class Output:
     closing: bool = False
     error: str | None = None
     transport_state: object | None = None
+    poll_failures: int = 0
+    last_playing_pos: float = 0.0
+    last_playing_at: float = 0.0
 
     @property
     def current(self):
@@ -78,15 +86,51 @@ class DirectOutputs:
         leader = members[0] if members else entity_id
         return leader if self.is_heos(leader) else entity_id
 
+    def _heos_group_members(self, entity_id):
+        if not self.is_heos(entity_id):
+            return {entity_id}
+        state = self.hass.states.get(entity_id)
+        members = state.attributes.get("group_members") if state else None
+        result = {entity_id, self.heos_leader(entity_id)}
+        if members:
+            result.update(m for m in members if isinstance(m, str))
+        return result
+
+    def _supports(self, entity_id, feature_flag):
+        state = self.hass.states.get(entity_id)
+        if not state:
+            return False
+        features = state.attributes.get("supported_features")
+        try:
+            return bool(int(features or 0) & int(feature_flag))
+        except (TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _has_cause(err, cls):
+        cur = err
+        seen = set()
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            if isinstance(cur, cls):
+                return True
+            cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+        return False
+
     async def heos_state(self, route):
         """HEOS reports queue slot IDs, not URLs; verify the leader's real URI."""
         state = self.hass.states.get(route.entity_id)
         if not state or state.state in ("unknown", "unavailable"):
             return state
-        values, transport = await asyncio.gather(
+        results = await asyncio.gather(
             self.heos_request(route.entity_id, "GetPositionInfo"),
             self.heos_request(route.entity_id, "GetTransportInfo"),
+            return_exceptions=True,
         )
+        for res in results:
+            if isinstance(res, Exception):
+                raise res
+        values, transport = results
 
         def seconds(text):
             try:
@@ -105,8 +149,9 @@ class DirectOutputs:
         attrs["heos_transport_state"] = transport.get("CurrentTransportState")
         return SimpleNamespace(state=actual_state, attributes=attrs)
 
-    async def heos_request(self, entity_id, action):
-        """Read AVTransport state from the receiver's current group leader."""
+    async def heos_request(self, entity_id, action, arguments="", timeout=1.5):
+        """Send one AVTransport action to the receiver's current group leader."""
+        import aiohttp
         from aiohttp import ClientTimeout
         from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
@@ -120,27 +165,73 @@ class DirectOutputs:
         service = "urn:schemas-upnp-org:service:AVTransport:1"
         body = (f'<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">'
                 f'<s:Body><u:{action} xmlns:u="{service}">'
-                f'<InstanceID>0</InstanceID></u:{action}></s:Body></s:Envelope>')
+                f'<InstanceID>0</InstanceID>{arguments}</u:{action}></s:Body></s:Envelope>')
         session = async_get_clientsession(self.hass)
-        async with session.post(
-            f"http://{host}:60006/upnp/control/renderer_dvc/AVTransport",
-            data=body, headers={"Content-Type": "text/xml; charset=utf-8",
-                               "SOAPAction": f'"{service}#{action}"'},
-            timeout=ClientTimeout(total=2),
-        ) as response:
-            payload = await response.read()
+        url = f"http://{host}:60006/upnp/control/renderer_dvc/AVTransport"
+        headers = {
+            "Content-Type": "text/xml; charset=utf-8",
+            "SOAPAction": f'"{service}#{action}"',
+            "Connection": "close",
+        }
+        transient_errors = (aiohttp.ClientConnectionError, aiohttp.ServerDisconnectedError, asyncio.TimeoutError)
+        for attempt in range(2):
             try:
-                document = ElementTree.fromstring(payload)
-            except ElementTree.ParseError as err:
-                response.raise_for_status()
-                raise OutputRequestError(f"HEOS вернул некорректный ответ для {action}") from err
-            values = {node.tag.rsplit("}", 1)[-1]: node.text for node in document.iter()}
-            if "Fault" in values:
-                code = values.get("errorCode") or "?"
-                reason = values.get("errorDescription") or "ошибка AVTransport"
-                raise OutputRequestError(f"HEOS: {reason} (код {code}, {action})")
-            response.raise_for_status()
-        return values
+                async with session.post(
+                    url,
+                    data=body,
+                    headers=headers,
+                    timeout=ClientTimeout(total=timeout),
+                ) as response:
+                    payload = await response.read()
+                    try:
+                        document = ElementTree.fromstring(payload)
+                    except ElementTree.ParseError as err:
+                        response.raise_for_status()
+                        raise OutputRequestError(f"HEOS вернул некорректный ответ для {action}") from err
+                    values = {node.tag.rsplit("}", 1)[-1]: node.text for node in document.iter()}
+                    if "Fault" in values:
+                        code = values.get("errorCode") or "?"
+                        reason = values.get("errorDescription") or "ошибка AVTransport"
+                        raise OutputRequestError(f"HEOS: {reason} (код {code}, {action})")
+                    if action in ("Play", "Pause") and f"{action}Response" not in values:
+                        raise OutputRequestError(f"HEOS не подтвердил команду {action}")
+                    response.raise_for_status()
+                    return values
+            except transient_errors as err:
+                if attempt == 0:
+                    await asyncio.sleep(0.15)
+                    continue
+                raise OutputRequestError(f"Нет связи с HEOS ({action}): {err}") from err
+            except aiohttp.ClientError as err:
+                raise OutputRequestError(f"Нет связи с HEOS ({action}): {err}") from err
+
+    async def _heos_transport(self, entity_id, action):
+        """Pause or resume HEOS via HA service if supported, with UPnP SOAP fallback."""
+        try:
+            from homeassistant.components.media_player import MediaPlayerEntityFeature
+            pause_flag = MediaPlayerEntityFeature.PAUSE
+            play_flag = MediaPlayerEntityFeature.PLAY
+        except ImportError:
+            pause_flag, play_flag = 1, 16384
+        try:
+            from homeassistant.exceptions import ServiceNotSupported
+        except ImportError:
+            ServiceNotSupported = ()
+
+        leader = self.heos_leader(entity_id)
+        feature = pause_flag if action == "pause" else play_flag
+        service_action = "media_pause" if action == "pause" else "media_play"
+        if self._supports(leader, feature):
+            try:
+                await self.call(service_action, leader)
+                return
+            except OutputRequestError as err:
+                if not (ServiceNotSupported and self._has_cause(err, ServiceNotSupported)):
+                    raise
+        if action == "pause":
+            await self.heos_request(leader, "Pause", timeout=4)
+        else:
+            await self.heos_request(leader, "Play", "<Speed>1</Speed>", timeout=4)
 
     async def poll_heos(self, _now=None):
         if self._closed or self._polling_heos:
@@ -150,22 +241,35 @@ class DirectOutputs:
             for route in list(self.routes.values()):
                 if route.closing or not self.is_heos(route.entity_id):
                     continue
+                if not route.active:
+                    route.transport_state = None
+                    route.poll_failures = 0
+                    continue
                 url = route.url
                 try:
                     state = await self.heos_state(route)
                 except Exception:
-                    route.transport_state = None
+                    async with self.lock(route.station):
+                        if self.routes.get(route.station) is route and route.url == url:
+                            route.poll_failures += 1
+                            if route.poll_failures >= 3:
+                                route.transport_state = None
                     continue
-                if self._closed or self.routes.get(route.station) is not route or route.url != url:
-                    continue
-                if (state and state.state in ("playing", "buffering") and route.observed
-                        and not state.attributes.get("media_content_id")):
-                    # HEOS briefly empties its URI before reporting idle at EOF.
-                    # Keep the last verified position to recognize that EOF.
-                    continue
-                old, route.transport_state = route.transport_state, state
-                await self.handle_event(SimpleNamespace(data={"entity_id": route.entity_id,
-                    "old_state": old, "new_state": state, "verified_transport": True}))
+                try:
+                    async with self.lock(route.station):
+                        if (self._closed or self.routes.get(route.station) is not route
+                                or route.url != url or not route.active):
+                            continue
+                        route.poll_failures = 0
+                        if (state and state.state in ("playing", "buffering") and route.observed
+                                and not state.attributes.get("media_content_id")):
+                            # HEOS briefly empties its URI before reporting idle at EOF.
+                            # Keep the last verified position to recognize that EOF.
+                            continue
+                        old, route.transport_state = route.transport_state, state
+                        await self._handle_event_locked(route, old, state, verified_transport=True)
+                except Exception:
+                    _LOGGER.exception("HEOS poll handling failed for %s", route.station)
         finally:
             self._polling_heos = False
 
@@ -202,15 +306,13 @@ class DirectOutputs:
             # observes the leader's unrelated/stopped transport instead.
             target = self.heos_leader(target)
         try:
+            from homeassistant.exceptions import HomeAssistantError, ServiceNotSupported
+        except ImportError:
+            HomeAssistantError = ()
+            ServiceNotSupported = ()
+        try:
             await self.hass.services.async_call("media_player", action, {"entity_id": [target], **data}, blocking=True)
         except Exception as err:
-            if self.is_heos(target) and action in ("media_pause", "media_play"):
-                try:
-                    from homeassistant.exceptions import HomeAssistantError
-                except ImportError:
-                    HomeAssistantError = ()
-                if isinstance(err, HomeAssistantError):
-                    raise OutputRequestError(f"HEOS transport action failed: {action}") from err
             cause = err
             while cause is not None:
                 error_id = getattr(cause, "error_id", None)
@@ -222,12 +324,33 @@ class DirectOutputs:
                     text = getattr(cause, "error_text", "Команда отклонена")
                     raise OutputRequestError(f"HEOS: {text} (код {error_id}, {action})") from err
                 cause = cause.__cause__
+            if ServiceNotSupported and isinstance(err, ServiceNotSupported):
+                raise OutputRequestError(f"Плеер не поддерживает действие {action}") from err
+            if self.is_heos(target) and HomeAssistantError and isinstance(err, HomeAssistantError):
+                raise OutputRequestError(f"HEOS: ошибка команды {action}: {err}") from err
             raise
 
     def matches(self, route, state):
         if self.is_heos(route.entity_id) and state is self.hass.states.get(route.entity_id):
             state = route.transport_state
-        return bool(state and route.url and str(state.attributes.get("media_content_id") or "") == route.url)
+        if not state or not route.url:
+            return False
+        actual = str(state.attributes.get("media_content_id") or "")
+        if not actual:
+            return False
+        if actual == route.url or html.unescape(actual) == route.url:
+            return True
+        if "/api/yandex_music_chaos/v1/stream/" in route.url and "/api/yandex_music_chaos/v1/stream/" in actual:
+            u1, u2 = urlsplit(route.url), urlsplit(html.unescape(actual))
+            if u1.path == u2.path:
+                q1, q2 = parse_qs(u1.query), parse_qs(u2.query)
+                if q1.get("key") == q2.get("key") and q1.get("n") == q2.get("n"):
+                    return True
+        elif "/api/yandex_music_chaos/v1/stream/" not in route.url:
+            u1, u2 = urlsplit(route.url), urlsplit(html.unescape(actual))
+            if u1.path not in ("", "/") and u1.path == u2.path:
+                return True
+        return False
 
     async def select(self, station, source, direct):
         async with self.lock(station):
@@ -246,13 +369,19 @@ class DirectOutputs:
                 state = self.hass.states.get(receiver)
                 if not state or state.state in ("unknown", "unavailable"):
                     raise OutputRequestError("Внешний плеер недоступен")
-                if receiver == station or any(r.entity_id == receiver and s != station for s, r in self.routes.items()):
+                target_group = self._heos_group_members(receiver)
+                leader = self.heos_leader(receiver)
+                if receiver == station or any(
+                    (target_group & self._heos_group_members(r.entity_id)) and s != station
+                    for s, r in self.routes.items()
+                ):
                     raise OutputRequestError("Этот внешний плеер уже выбран у другой Станции")
                 if current and current.entity_id == receiver and not entity.sync_enabled:
                     self.verify(current)
                     return
                 station_state = self.hass.states.get(station)
-                if state.state in ("playing", "buffering") and not (current and self.matches(current, state)):
+                leader_state = self.hass.states.get(leader) if leader != receiver else state
+                if leader_state and leader_state.state in ("playing", "buffering") and not (current and self.matches(current, leader_state)):
                     raise OutputRequestError("На внешнем плеере уже играет другой контент. Сначала остановите его")
                 # Selecting an output is an explicit request to leave the
                 # Station. Validate the receiver first, then pause through the
@@ -261,12 +390,13 @@ class DirectOutputs:
                 if station_state and station_state.state in ("playing", "buffering"):
                     await self.call("media_pause", station)
                 await self.release(station, stop=True)
-                await self.service.radio.control(station, "detach")
+                await self.service.radio.control_locked(station, "detach")
                 # Public source service disables YandexStation's native mirroring.
                 # Do not monkey-patch the dependency or change its global config.
                 from custom_components.yandex_station.core.yandex_station import SOURCE_STATION
                 await self.call("select_source", station, source=SOURCE_STATION)
                 if entity.sync_enabled:
+                    await self.save_preferences()
                     raise OutputRequestError("YandexStation не отключила синхронизацию; прямой запуск отменён")
                 self.routes[station] = Output(station, source, receiver)
             else:
@@ -282,7 +412,7 @@ class DirectOutputs:
             return
         route.active = False
         route.closing = True
-        await self.service.radio.control(station, "detach")
+        await self.service.radio.control_locked(station, "detach")
         self.routes.pop(station, None)
         if stop and self.matches(route, self.hass.states.get(route.entity_id)):
             await self.call("media_stop", route.entity_id)
@@ -305,10 +435,14 @@ class DirectOutputs:
         if self.is_heos(route.entity_id):
             url = self.service.local_stream_url(str(track["id"]))
         self.verify(route)
-        previous = (route.tracks, route.index, route.radio, route.url, route.observed, route.active, route.transport_state)
+        previous = (route.tracks, route.index, route.radio, route.url, route.observed, route.active,
+                    route.transport_state, route.poll_failures, route.last_playing_pos, route.last_playing_at)
         route.tracks, route.index, route.radio, route.url = tracks, index, radio, url
         route.observed, route.active, route.error = False, True, None
         route.transport_state = None
+        route.poll_failures = 0
+        route.last_playing_pos = 0.0
+        route.last_playing_at = 0.0
         route.started_at = time.monotonic()
         try:
             if self.is_heos(route.entity_id):
@@ -321,13 +455,14 @@ class DirectOutputs:
                                    "metadata": {"metadataType": 3, "title": track.get("title", ""),
                                                 "artist": track.get("artists", "")}})
         except Exception:
-            route.tracks, route.index, route.radio, route.url, route.observed, route.active, route.transport_state = previous
+            (route.tracks, route.index, route.radio, route.url, route.observed, route.active,
+             route.transport_state, route.poll_failures, route.last_playing_pos, route.last_playing_at) = previous
             route.error = "Не удалось отправить трек внешнему плееру"
             raise
 
     async def playlist(self, station, tracks, index):
         async with self.lock(station):
-            await self.service.radio.control(station, "detach")
+            await self.service.radio.control_locked(station, "detach")
             route = self.routes.get(station)
             if not route:
                 raise YandexMusicError("Прямой внешний source не выбран")
@@ -342,11 +477,13 @@ class DirectOutputs:
 
     async def start_radio(self, station, seed):
         async with self.lock(station):
-            route = self.routes[station]
+            route = self.routes.get(station)
+            if not route:
+                raise OutputRequestError("Прямой внешний source больше не выбран")
             active = route.active
             route.active = False
             try:
-                await self.service.radio.start(station, seed)
+                await self.service.radio.start_locked(station, seed)
             except Exception:
                 route.active = active
                 raise
@@ -355,15 +492,15 @@ class DirectOutputs:
         if action == "stop":
             await self.stop(station)
             return
-        route = self.routes.get(station)
-        if not route:
-            raise YandexMusicError("Прямой внешний source не выбран")
-        if route.radio and action in ("next", "previous"):
-            await self.service.radio.control(station, action)
-            return
         async with self.lock(station):
+            route = self.routes.get(station)
+            if not route:
+                raise YandexMusicError("Прямой внешний source не выбран")
+            if route.radio and action in ("next", "previous"):
+                await self.service.radio.control_locked(station, action)
+                return
             if (not route.active and route.current
-                    and (action == "play" or action == "toggle" and not self.is_heos(route.entity_id))):
+                    and action in ("play", "toggle") and not self.is_heos(route.entity_id)):
                 await self.play(route, route.tracks, route.index)
                 return
             if action in ("next", "previous"):
@@ -372,35 +509,70 @@ class DirectOutputs:
                     return
                 await self.play(route, route.tracks, target)
                 return
-            if action == "stop":
-                route.active = False
             if self.is_heos(route.entity_id) and action in ("play", "pause", "toggle"):
                 state = None
                 restore_route = False
-                if action == "toggle":
+                if action == "toggle" or (action == "play" and not route.active):
                     try:
                         status = await self.heos_state(route)
                     except OutputRequestError:
                         raise
                     except Exception as err:
-                        raise OutputRequestError("Could not read HEOS transport state; toggle canceled") from err
-                    state = status.attributes.get("heos_transport_state")
-                    if state == "PLAYING":
-                        action = "pause"
-                    elif state == "PAUSED_PLAYBACK":
-                        action = "play"
-                        restore_route = not route.active and self.matches(route, status)
-                    elif state == "STOPPED":
-                        if not route.active and route.current:
-                            await self.play(route, route.tracks, route.index)
+                        raise OutputRequestError("Внешний HEOS-плеер недоступен; переключение отменено") from err
+                    if not status:
+                        if action == "play" and not route.active and route.current:
+                            if route.radio and station in self.service.radio.sessions:
+                                s = self.service.radio.sessions[station]
+                                await self.service.radio.control_locked(station, "select", index=s.index)
+                                return
+                            await self.play(route, route.tracks, route.index, radio=False)
                             return
-                        action = "play"
+                        raise OutputRequestError("Внешний HEOS-плеер недоступен; переключение отменено")
+                    state = status.attributes.get("heos_transport_state")
+                    if action == "play":
+                        if state in ("PLAYING", "TRANSITIONING"):
+                            if not route.active and self.matches(route, status):
+                                if route.radio and station not in self.service.radio.sessions:
+                                    route.radio = False
+                                route.active = True
+                                route.error = None
+                            return
+                        if state == "PAUSED_PLAYBACK":
+                            restore_route = not route.active and self.matches(route, status)
+                        elif state in ("STOPPED", "NO_MEDIA_PRESENT"):
+                            if route.current:
+                                if route.radio and station in self.service.radio.sessions:
+                                    s = self.service.radio.sessions[station]
+                                    await self.service.radio.control_locked(station, "select", index=s.index)
+                                    return
+                                await self.play(route, route.tracks, route.index, radio=False)
+                                return
                     else:
-                        raise OutputRequestError(f"Состояние HEOS {state or 'неизвестно'}; переключение отменено")
+                        if state == "PLAYING":
+                            action = "pause"
+                        elif state == "PAUSED_PLAYBACK":
+                            action = "play"
+                            restore_route = not route.active and self.matches(route, status)
+                        elif state in ("STOPPED", "NO_MEDIA_PRESENT"):
+                            if route.active and not route.observed and time.monotonic() - route.started_at < 8:
+                                return
+                            if route.current:
+                                if route.radio and station in self.service.radio.sessions:
+                                    s = self.service.radio.sessions[station]
+                                    await self.service.radio.control_locked(station, "select", index=s.index)
+                                    return
+                                await self.play(route, route.tracks, route.index, radio=False)
+                                return
+                            action = "play"
+                        else:
+                            raise OutputRequestError(f"Состояние HEOS {state or 'неизвестно'}; переключение отменено")
                 was_inactive = not route.active
-                await self.call("media_pause" if action == "pause" else "media_play", route.entity_id)
+                await self._heos_transport(route.entity_id, "pause" if action == "pause" else "play")
                 if action == "play" and was_inactive and route.current and restore_route:
+                    if route.radio and station not in self.service.radio.sessions:
+                        route.radio = False
                     route.active = True
+                    route.error = None
                 return
             actions = {"play":"media_play", "pause":"media_pause", "toggle":"media_play_pause",
                        "stop":"media_stop", "seek":"media_seek", "volume_set":"volume_set", "mute":"volume_mute"}
@@ -418,21 +590,31 @@ class DirectOutputs:
     async def stop(self, station):
         """Stop playback and return this Station to its own speaker, silently."""
         async with self.lock(station):
-            entity = self.station_entity(station)
             route = self.routes.get(station)
-            if route:
-                route.active = False  # A late EOF must not restart the queue.
-            await self.service.radio.control(station, "detach")
-            await self.call("media_stop", route.entity_id if route else station)
+            if route is None:
+                await self.service.radio.control_locked(station, "detach")
+                await self.call("media_stop", station)
+                entity = self.receiver_entity(station)
+                if getattr(entity, "sync_enabled", False):
+                    from custom_components.yandex_station.core.yandex_station import SOURCE_STATION
+                    await self.call("select_source", station, source=SOURCE_STATION)
+                return
+            entity = self.station_entity(station)
+            route.active = False  # A late EOF must not restart the queue.
+            await self.service.radio.control_locked(station, "detach")
+            try:
+                await self.call("media_stop", route.entity_id)
+            except Exception as err:
+                _LOGGER.warning("Failed to stop external output %s: %s", route.entity_id, err)
             state = self.hass.states.get(station)
-            if route and state and state.state in ("playing", "buffering"):
+            if state and state.state in ("playing", "buffering"):
                 await self.call("media_stop", station)
             from custom_components.yandex_station.core.yandex_station import SOURCE_STATION
             await self.call("select_source", station, source=SOURCE_STATION)
-            if entity.sync_enabled:
-                raise OutputRequestError("Не удалось вернуть источник на Станцию")
             self.routes.pop(station, None)
             await self.save_preferences()
+            if entity.sync_enabled:
+                raise OutputRequestError("Не удалось вернуть источник на Станцию")
 
     def project(self, station, row):
         route = self.routes.get(station)
@@ -464,54 +646,88 @@ class DirectOutputs:
                 "output_error": error}
 
     async def handle_event(self, event):
+        entity_id = event.data.get("entity_id")
+        verified = bool(event.data.get("verified_transport"))
         for station, route in list(self.routes.items()):
-            if event.data.get("entity_id") != route.entity_id or not route.active:
+            if entity_id != route.entity_id or not route.active:
                 continue
-            if self.is_heos(route.entity_id) and not event.data.get("verified_transport"):
+            if self.is_heos(route.entity_id) and not verified:
                 continue
-            # Receiver events only. The Station may finish minutes earlier or
-            # later; its progress/paused state has no authority here.
-            old, new = event.data.get("old_state"), event.data.get("new_state")
-            if not new or new.state in ("unknown", "unavailable", "buffering"):
-                continue
-            if self.matches(route, new) and new.state in ("playing", "paused"):
-                if new.state == "playing":
-                    route.observed = True
-                if route.radio:
-                    await self.radio_event(route, old, new)
-                return
-            if not route.observed:
-                return  # Startup idle/old-track events are not EOF.
-            if old and not self.matches(route, old):
-                return  # Late event from a previous track.
-            if new.state in ("idle", "off") or new.attributes.get("media_content_id"):
-                duration = float((route.current or {}).get("duration") or (old.attributes.get("media_duration") if old else 0) or 0)
-                ended = new.state == "idle" and old and old.state == "playing" and self.matches(route, old)
-                # Avoid treating an early external stop/replacement as natural
-                # completion. Never advance merely because a duration elapsed.
-                ended = ended and duration > 0 and position(old) >= duration - 3
-                if not ended:
-                    route.active = False
-                    if new.state == "idle" and old and self.matches(route, old) and duration > 0:
-                        route.error = "HEOS остановил поток до конца трека. Повторите запуск и проверьте доступность аудио"
-                    if route.radio:
-                        await self.service.radio.control(station, "detach")
-                    return
-                if route.radio:
-                    await self.radio_event(route, old, new)
-                else:
-                    async with self.lock(station):
-                        if self.routes.get(station) is route and route.active:
-                            if route.index + 1 >= len(route.tracks):
-                                route.active = False
-                            else:
-                                try:
-                                    await self.play(route, route.tracks, route.index + 1)
-                                except Exception:
-                                    route.active = False
-                                    route.error = "Не удалось продолжить очередь внешнего плеера"
+            async with self.lock(station):
+                current = self.routes.get(station)
+                if current is not route or not route.active:
+                    continue
+                await self._handle_event_locked(
+                    route,
+                    event.data.get("old_state"),
+                    event.data.get("new_state"),
+                    verified_transport=verified,
+                )
+            return
 
-    async def radio_event(self, route, old, new):
+    async def _handle_event_locked(self, route, old, new, verified_transport=False):
+        station = route.station
+        # Receiver events only. The Station may finish minutes earlier or
+        # later; its progress/paused state has no authority here.
+        if not new or new.state in ("unknown", "unavailable", "buffering"):
+            return
+        if self.matches(route, new) and new.state in ("playing", "paused"):
+            if new.state == "playing":
+                route.observed = True
+                route.last_playing_pos = position(new)
+                route.last_playing_at = time.monotonic()
+            if route.radio:
+                await self.radio_event(route, old, new)
+            return
+        if not route.observed:
+            return  # Startup idle/old-track events are not EOF.
+        if old and not self.matches(route, old):
+            return  # Late event from a previous track.
+        if new.state in ("idle", "off") or new.attributes.get("media_content_id"):
+            duration = float((route.current or {}).get("duration") or (old.attributes.get("media_duration") if old else 0) or 0)
+            tolerance = 5 if verified_transport else 3
+            elapsed = max(0.0, time.monotonic() - route.last_playing_at) if route.last_playing_at > 0 else 999.0
+            pos_old = position(old) if old and self.matches(route, old) else 0.0
+            pos_est = route.last_playing_pos + (elapsed if elapsed <= 15 else 0.0)
+            old_ok = (
+                (old is not None and self.matches(route, old) and old.state in ("playing", "buffering"))
+                or (old is None and route.last_playing_at > 0 and elapsed <= 10)
+            )
+            ended = new.state == "idle" and old_ok and duration > 0 and max(pos_old, pos_est) >= duration - tolerance
+            if not ended:
+                route.active = False
+                route.transport_state = None
+                if new.state == "idle" and old_ok and duration > 0:
+                    label = "HEOS" if self.is_heos(route.entity_id) else "Внешний плеер"
+                    route.error = f"{label} остановил поток до конца трека. Повторите запуск и проверьте доступность аудио"
+                if route.radio:
+                    await self.service.radio.control_locked(station, "detach")
+                return
+            if route.radio:
+                await self.radio_event(route, old, new, ended=True, played_seconds=min(max(pos_old, pos_est), duration))
+            else:
+                if route.index + 1 >= len(route.tracks):
+                    route.active = False
+                else:
+                    try:
+                        await self.play(route, route.tracks, route.index + 1)
+                    except Exception:
+                        route.active = False
+                        route.error = "Не удалось продолжить очередь внешнего плеера"
+
+    async def radio_event(self, route, old, new, ended=False, played_seconds=None):
+        if old is None and route.last_playing_at > 0 and route.current:
+            elapsed = max(0.0, time.monotonic() - route.last_playing_at)
+            est_pos = route.last_playing_pos + (elapsed if elapsed <= 15 else 0.0)
+            old = SimpleNamespace(
+                state="playing",
+                attributes={
+                    "media_content_id": route.url,
+                    "media_position": est_pos,
+                    "media_duration": route.current.get("duration"),
+                },
+            )
+
         def convert(state):
             if state is None:
                 return None
@@ -519,8 +735,9 @@ class DirectOutputs:
             attrs["media_content_id"] = str(route.current["id"]) if self.matches(route, state) else ""
             attrs.setdefault("media_duration", (route.current or {}).get("duration"))
             return SimpleNamespace(state=state.state, attributes=attrs)
-        await self.service.radio.handle_event(SimpleNamespace(data={
-            "entity_id": route.station, "old_state": convert(old), "new_state": convert(new), "direct_output": True}))
+        await self.service.radio.handle_event_locked(SimpleNamespace(data={
+            "entity_id": route.station, "old_state": convert(old), "new_state": convert(new),
+            "direct_output": True, "ended": ended, "played_seconds": played_seconds}))
 
     def close(self):
         self._closed = True
