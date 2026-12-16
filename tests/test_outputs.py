@@ -305,56 +305,104 @@ class DirectOutputTest(unittest.IsolatedAsyncioTestCase):
         await self.outputs.playlist("one",self.tracks,0)
         self.outputs.routes["one"].active=True
         self.helper.states[receiver.entity_id]=NS(state="playing",attributes={"group_members":[leader.entity_id]})
-        statuses=iter(["PLAYING","PAUSED_PLAYBACK","NO_MEDIA_PRESENT"])
-        calls=[]
-        async def request(entity_id,action,arguments="",**kwargs):
-            calls.append((self.outputs.heos_leader(entity_id),action))
-            if action=="GetTransportInfo":return {"CurrentTransportState":next(statuses)}
-            return {}
-        self.outputs.heos_request=request
+        statuses=iter(["PLAYING","PAUSED_PLAYBACK","STOPPED","NO_MEDIA_PRESENT"])
+        reads=[]
+        async def observed_state(_route):
+            reads.append(self.outputs.heos_leader(_route.entity_id))
+            transport=next(statuses)
+            return NS(state="playing",attributes={"heos_transport_state":transport,
+                "media_content_id":_route.url})
+        self.outputs.heos_state=observed_state
         await self.outputs.command("one","pause",{})
+        await self.outputs.command("one","play",{})
+        await self.outputs.command("one","toggle",{})
         await self.outputs.command("one","toggle",{})
         await self.outputs.command("one","toggle",{})
         self.helper.states[receiver.entity_id].attributes["group_members"]=[receiver.entity_id]
         with self.assertRaisesRegex(RuntimeError,"NO_MEDIA_PRESENT"):
             await self.outputs.command("one","toggle",{})
-        self.assertEqual(calls,[(leader.entity_id,"Pause"),(leader.entity_id,"GetTransportInfo"),
-                                (leader.entity_id,"Pause"),(leader.entity_id,"GetTransportInfo"),
-                                (leader.entity_id,"Play"),
-                                (receiver.entity_id,"GetTransportInfo")])
-        self.assertEqual([call[1] for call in self.helper.calls].count("media_pause"),0)
+        self.assertEqual(reads,[leader.entity_id]*3+[receiver.entity_id])
+        self.assertEqual([call[1] for call in self.helper.calls[-5:]],
+                         ["media_pause","media_play","media_pause","media_play","media_play"])
+        self.assertEqual([call[2]["entity_id"] for call in self.helper.calls[-5:]],
+                         [[leader.entity_id]]*5)
         self.assertEqual([call[1] for call in self.helper.calls].count("media_play_pause"),0)
 
-    async def test_heos_action_surfaces_soap_fault_and_unconfirmed_success(self):
+    async def test_heos_inactive_toggle_uses_state_while_play_restarts_queue(self):
+        receiver=NS(entity_id="media_player.receiver",platform=NS(platform_name="heos"))
+        leader=NS(entity_id="media_player.leader",platform=NS(platform_name="heos"))
+        self.hass.data["entity_components"]["media_player"].entities.extend([receiver,leader])
+        await self.select()
+        self.outputs.routes["one"].entity_id=receiver.entity_id
+        self.helper.states[receiver.entity_id]=NS(state="paused",attributes={"group_members":[leader.entity_id]})
+        await self.outputs.playlist("one",self.tracks,0)
+        self.outputs.routes["one"].active=False
+        route=self.outputs.routes["one"]
+        statuses=iter([
+            ("PLAYING", route.url),
+            ("PAUSED_PLAYBACK", route.url),
+            ("PAUSED_PLAYBACK", "http://receiver/unrelated"),
+            ("STOPPED", ""),
+        ])
+        reads=[]
+        async def observed_state(_route):
+            reads.append("GetTransportInfo+GetPositionInfo")
+            transport, uri=next(statuses)
+            return NS(state="playing" if transport=="PLAYING" else "paused",
+                      attributes={"heos_transport_state":transport,"media_content_id":uri})
+        self.outputs.heos_state=observed_state
+        before=len(self.helper.calls)
+        # A stale inactive flag must not restart an item the receiver is already playing.
+        await self.outputs.command("one","toggle",{})
+        self.assertFalse(route.active)
+        self.assertEqual(self.helper.calls[-1][1],"media_pause")
+        # A paused route is monitored again only when the observed URI is ours.
+        self.outputs.routes["one"].active=False
+        await self.outputs.command("one","toggle",{})
+        self.assertTrue(route.active)
+        self.assertEqual(self.helper.calls[-1][1],"media_play")
+        self.outputs.routes["one"].active=False
+        await self.outputs.command("one","toggle",{})
+        self.assertFalse(route.active)
+        self.assertEqual(self.helper.calls[-1][1],"media_play")
+        self.outputs.routes["one"].active=False
+        route.index=1
+        await self.outputs.command("one","toggle",{})
+        self.assertEqual(route.index,1)
+        self.assertEqual(reads, ["GetTransportInfo+GetPositionInfo"]*4)
+        self.assertEqual([call[1] for call in self.helper.calls[before:]],
+                         ["media_pause","media_play","media_play","clear_playlist","play_media"])
+        self.outputs.routes["one"].active=False
+        await self.outputs.command("one","play",{})
+        self.assertEqual([call[1] for call in self.helper.calls[before:]],
+                         ["media_pause","media_play","media_play","clear_playlist","play_media",
+                          "clear_playlist","play_media"])
+
+    async def test_heos_service_not_supported_becomes_safe_typed_output_error(self):
         receiver=NS(entity_id="media_player.receiver",platform=NS(platform_name="heos"))
         leader=NS(entity_id="media_player.leader",platform=NS(platform_name="heos"),
                   _player=NS(ip_address="192.0.2.2"))
         self.hass.data["entity_components"]["media_player"].entities.extend([receiver,leader])
         self.helper.states[receiver.entity_id]=NS(state="playing",attributes={"group_members":[leader.entity_id]})
-        client=ModuleType("homeassistant.helpers.aiohttp_client")
-        client.async_get_clientsession=lambda hass:Session()
-        aiohttp=ModuleType("aiohttp")
-        aiohttp.ClientTimeout=lambda **kwargs:kwargs
-        class Response:
-            def __init__(self,body):self.body=body
-            async def __aenter__(self):return self
-            async def __aexit__(self,*args):return False
-            def raise_for_status(self):pass
-            async def read(self):return self.body
-        class Session:
-            body=b'<s:Fault xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><detail><UPnPError><errorCode>701</errorCode><errorDescription>Transition not available</errorDescription></UPnPError></detail></s:Fault>'
-            def post(self,*args,**kwargs):return Response(self.body)
-        outputs_modules={client.__name__:client,"aiohttp":aiohttp}
-        with patch.dict(sys.modules,outputs_modules):
-            with self.assertRaisesRegex(RuntimeError,"701"):
-                await self.outputs.heos_request(receiver.entity_id,"Pause")
-            Session.body=b'<u:PauseResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"/>'
-            await self.outputs.heos_request(receiver.entity_id,"Pause")
-            Session.body=b'<u:PlayResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"/>'
-            await self.outputs.heos_request(receiver.entity_id,"Play","<Speed>1</Speed>")
-            Session.body=b"<root/>"
-            with self.assertRaisesRegex(RuntimeError,"не подтвердил команду Play"):
-                await self.outputs.heos_request(receiver.entity_id,"Play","<Speed>1</Speed>")
+        homeassistant=ModuleType("homeassistant")
+        homeassistant.__path__=[]
+        exceptions=ModuleType("homeassistant.exceptions")
+        class HomeAssistantError(Exception):pass
+        class ServiceNotSupported(HomeAssistantError):pass
+        exceptions.HomeAssistantError=HomeAssistantError
+        calls=[]
+        async def rejected(domain,action,data,**kwargs):
+            calls.append((domain,action,data))
+            raise ServiceNotSupported("https://cdn.example/track?token=sentinel-secret")
+        self.hass.services.async_call=rejected
+        with patch.dict(sys.modules,{"homeassistant":homeassistant,"homeassistant.exceptions":exceptions}):
+            with self.assertRaises(RuntimeError) as raised:
+                await self.outputs.call("media_pause",receiver.entity_id)
+        self.assertEqual(raised.exception.status_code,409)
+        self.assertNotIn("sentinel-secret",str(raised.exception))
+        self.assertNotIn("https://",str(raised.exception))
+        self.assertEqual(calls[0][1],"media_pause")
+        self.assertEqual(calls[0][2]["entity_id"],[leader.entity_id])
 
     async def test_project_handles_missing_station_source_list_during_startup(self):
         await self.select()
@@ -415,16 +463,12 @@ class DirectOutputTest(unittest.IsolatedAsyncioTestCase):
         await self.outputs.playlist('one',self.tracks,0)
         self.assertEqual([c[2]['entity_id'] for c in self.helper.calls[-2:]],[['media_player.denon'],['media_player.denon']])
         self.helper.states[receiver.entity_id]=NS(state='playing',attributes={'group_members':[hs2.entity_id,receiver.entity_id]})
-        control=[]
-        async def request(entity_id,action,arguments="",**kwargs):
-            control.append((self.outputs.heos_leader(entity_id),action))
-            return {"CurrentTransportState":"PLAYING"} if action=="GetTransportInfo" else {}
-        self.outputs.heos_request=request
         for action in ['pause','play','seek','mute','volume_set','stop']:
             await self.outputs.command('one',action,{'position':20,'level':.3})
-        self.assertEqual(control,[(hs2.entity_id,"Pause")])
-        self.assertEqual([c[2]['entity_id'] for c in self.helper.calls[-6:]],
-                         [[hs2.entity_id],[hs2.entity_id],[receiver.entity_id],[receiver.entity_id],[hs2.entity_id],['one']])
+        self.assertEqual([c[1] for c in self.helper.calls[-7:]],
+                         ['media_pause','media_play','media_seek','volume_mute','volume_set','media_stop','select_source'])
+        self.assertEqual([c[2]['entity_id'] for c in self.helper.calls[-7:]],
+                         [[hs2.entity_id],[hs2.entity_id],[hs2.entity_id],[receiver.entity_id],[receiver.entity_id],[hs2.entity_id],['one']])
         self.assertNotIn('one',self.outputs.routes)
 
     async def test_early_stop_retains_last_track_title_with_error(self):
@@ -454,13 +498,8 @@ class DirectOutputTest(unittest.IsolatedAsyncioTestCase):
         await self.outputs.playlist('one',self.tracks,0)
         self.assertEqual([a for a,d in calls],['clear_playlist','play_media'])
         self.assertTrue(self.outputs.routes['one'].active)
-        control=[]
-        async def request(entity_id,action,arguments="",**kwargs):
-            control.append(action)
-            return {}
-        self.outputs.heos_request=request
         await self.outputs.command('one','pause',{})
-        self.assertEqual(control,['Pause'])
+        self.assertEqual(calls[-1][0],'media_pause')
 
     async def test_heos_queue_errors_other_than_missing_data_are_not_ignored(self):
         receiver=NS(entity_id='media_player.receiver',platform=NS(platform_name='heos'))

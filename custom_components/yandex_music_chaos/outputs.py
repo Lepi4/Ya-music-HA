@@ -102,10 +102,11 @@ class DirectOutputs:
         actual_state = {"PLAYING": "playing", "PAUSED_PLAYBACK": "paused",
                         "STOPPED": "idle", "NO_MEDIA_PRESENT": "idle",
                         "TRANSITIONING": "buffering"}.get(transport.get("CurrentTransportState"), state.state)
+        attrs["heos_transport_state"] = transport.get("CurrentTransportState")
         return SimpleNamespace(state=actual_state, attributes=attrs)
 
-    async def heos_request(self, entity_id, action, arguments="", timeout=2):
-        """Send one AVTransport action to the receiver's current group leader."""
+    async def heos_request(self, entity_id, action):
+        """Read AVTransport state from the receiver's current group leader."""
         from aiohttp import ClientTimeout
         from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
@@ -119,13 +120,13 @@ class DirectOutputs:
         service = "urn:schemas-upnp-org:service:AVTransport:1"
         body = (f'<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">'
                 f'<s:Body><u:{action} xmlns:u="{service}">'
-                f'<InstanceID>0</InstanceID>{arguments}</u:{action}></s:Body></s:Envelope>')
+                f'<InstanceID>0</InstanceID></u:{action}></s:Body></s:Envelope>')
         session = async_get_clientsession(self.hass)
         async with session.post(
             f"http://{host}:60006/upnp/control/renderer_dvc/AVTransport",
             data=body, headers={"Content-Type": "text/xml; charset=utf-8",
                                "SOAPAction": f'"{service}#{action}"'},
-            timeout=ClientTimeout(total=timeout),
+            timeout=ClientTimeout(total=2),
         ) as response:
             payload = await response.read()
             try:
@@ -138,8 +139,6 @@ class DirectOutputs:
                 code = values.get("errorCode") or "?"
                 reason = values.get("errorDescription") or "ошибка AVTransport"
                 raise OutputRequestError(f"HEOS: {reason} (код {code}, {action})")
-            if action in ("Play", "Pause") and f"{action}Response" not in values:
-                raise OutputRequestError(f"HEOS не подтвердил команду {action}")
             response.raise_for_status()
         return values
 
@@ -205,6 +204,13 @@ class DirectOutputs:
         try:
             await self.hass.services.async_call("media_player", action, {"entity_id": [target], **data}, blocking=True)
         except Exception as err:
+            if self.is_heos(target) and action in ("media_pause", "media_play"):
+                try:
+                    from homeassistant.exceptions import HomeAssistantError
+                except ImportError:
+                    HomeAssistantError = ()
+                if isinstance(err, HomeAssistantError):
+                    raise OutputRequestError(f"HEOS transport action failed: {action}") from err
             cause = err
             while cause is not None:
                 error_id = getattr(cause, "error_id", None)
@@ -356,7 +362,8 @@ class DirectOutputs:
             await self.service.radio.control(station, action)
             return
         async with self.lock(station):
-            if action in ("play", "toggle") and not route.active and route.current:
+            if (not route.active and route.current
+                    and (action == "play" or action == "toggle" and not self.is_heos(route.entity_id))):
                 await self.play(route, route.tracks, route.index)
                 return
             if action in ("next", "previous"):
@@ -367,20 +374,33 @@ class DirectOutputs:
                 return
             if action == "stop":
                 route.active = False
-            if self.is_heos(route.entity_id) and action in ("pause", "toggle"):
+            if self.is_heos(route.entity_id) and action in ("play", "pause", "toggle"):
+                state = None
+                restore_route = False
                 if action == "toggle":
-                    status = await self.heos_request(route.entity_id, "GetTransportInfo")
-                    state = status.get("CurrentTransportState")
+                    try:
+                        status = await self.heos_state(route)
+                    except OutputRequestError:
+                        raise
+                    except Exception as err:
+                        raise OutputRequestError("Could not read HEOS transport state; toggle canceled") from err
+                    state = status.attributes.get("heos_transport_state")
                     if state == "PLAYING":
                         action = "pause"
-                    elif state in ("PAUSED_PLAYBACK", "STOPPED"):
+                    elif state == "PAUSED_PLAYBACK":
+                        action = "play"
+                        restore_route = not route.active and self.matches(route, status)
+                    elif state == "STOPPED":
+                        if not route.active and route.current:
+                            await self.play(route, route.tracks, route.index)
+                            return
                         action = "play"
                     else:
                         raise OutputRequestError(f"Состояние HEOS {state or 'неизвестно'}; переключение отменено")
-                if action == "pause":
-                    await self.heos_request(route.entity_id, "Pause", timeout=5)
-                else:
-                    await self.heos_request(route.entity_id, "Play", "<Speed>1</Speed>", timeout=5)
+                was_inactive = not route.active
+                await self.call("media_pause" if action == "pause" else "media_play", route.entity_id)
+                if action == "play" and was_inactive and route.current and restore_route:
+                    route.active = True
                 return
             actions = {"play":"media_play", "pause":"media_pause", "toggle":"media_play_pause",
                        "stop":"media_stop", "seek":"media_seek", "volume_set":"volume_set", "mute":"volume_mute"}

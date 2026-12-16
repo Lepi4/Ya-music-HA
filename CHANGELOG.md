@@ -1,5 +1,11 @@
 # Изменения
 
+## 0.4.9
+
+- HEOS Play and Pause use Home Assistant's native media player services on the current group leader; AVTransport SOAP remains read-only for state and progress.
+- Toggle reads fresh transport state and track URI before acting. Inactive routes do not replace a currently playing track, and paused routes resume monitoring only when the observed URI still belongs to the selected queue.
+- If HEOS reports STOPPED while an owned queue item is selected, toggle re-establishes that same item after the fresh state check.
+
 ## 0.4.8
 
 - The status panel tolerates a missing Station source list or a temporarily absent Station entity while restoring a direct output.
