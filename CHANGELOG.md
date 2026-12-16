@@ -1,5 +1,11 @@
 # Изменения
 
+## 0.4.8
+
+- The status panel tolerates a missing Station source list or a temporarily absent Station entity while restoring a direct output.
+- HEOS pause and toggle target the current group leader; toggle uses fresh transport state and receiver errors are surfaced.
+- Status diagnostics omit exception text so stream URLs and secrets are not returned or logged.
+
 ## 0.4.7
 
 - Кнопка «Стоп» останавливает воспроизведение и возвращает источник на саму Станцию без автоматического запуска музыки.

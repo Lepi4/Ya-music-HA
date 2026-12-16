@@ -80,35 +80,13 @@ class DirectOutputs:
 
     async def heos_state(self, route):
         """HEOS reports queue slot IDs, not URLs; verify the leader's real URI."""
-        from aiohttp import ClientTimeout
-        from homeassistant.helpers.aiohttp_client import async_get_clientsession
-
         state = self.hass.states.get(route.entity_id)
         if not state or state.state in ("unknown", "unavailable"):
             return state
-        leader = self.receiver_entity(self.heos_leader(route.entity_id))
-        # HA's HEOS entity wraps a pyheos player. Read its discovered address;
-        # do not store addresses or create a second HEOS control connection.
-        address = ip_address(str(getattr(getattr(leader, "_player", None), "ip_address", "")))
-        host = f"[{address}]" if address.version == 6 else str(address)
-        service = "urn:schemas-upnp-org:service:AVTransport:1"
-        session = async_get_clientsession(self.hass)
-
-        async def read(action):
-            body = ('<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">'
-                    '<s:Body><u:' + action + ' xmlns:u="' + service + '">'
-                    '<InstanceID>0</InstanceID></u:' + action + '></s:Body></s:Envelope>')
-            async with session.post(
-                f"http://{host}:60006/upnp/control/renderer_dvc/AVTransport",
-                data=body, headers={"Content-Type": "text/xml; charset=utf-8",
-                                   "SOAPAction": f'"{service}#{action}"'},
-                timeout=ClientTimeout(total=2),
-            ) as response:
-                response.raise_for_status()
-                document = ElementTree.fromstring(await response.read())
-            return {node.tag.rsplit("}", 1)[-1]: node.text for node in document.iter()}
-
-        values, transport = await asyncio.gather(read("GetPositionInfo"), read("GetTransportInfo"))
+        values, transport = await asyncio.gather(
+            self.heos_request(route.entity_id, "GetPositionInfo"),
+            self.heos_request(route.entity_id, "GetTransportInfo"),
+        )
 
         def seconds(text):
             try:
@@ -125,6 +103,45 @@ class DirectOutputs:
                         "STOPPED": "idle", "NO_MEDIA_PRESENT": "idle",
                         "TRANSITIONING": "buffering"}.get(transport.get("CurrentTransportState"), state.state)
         return SimpleNamespace(state=actual_state, attributes=attrs)
+
+    async def heos_request(self, entity_id, action, arguments="", timeout=2):
+        """Send one AVTransport action to the receiver's current group leader."""
+        from aiohttp import ClientTimeout
+        from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+        leader = self.receiver_entity(self.heos_leader(entity_id))
+        player = getattr(leader, "_player", None)
+        try:
+            address = ip_address(str(getattr(player, "ip_address", "")))
+        except ValueError as err:
+            raise OutputRequestError("Не удалось определить адрес HEOS-лидера") from err
+        host = f"[{address}]" if address.version == 6 else str(address)
+        service = "urn:schemas-upnp-org:service:AVTransport:1"
+        body = (f'<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">'
+                f'<s:Body><u:{action} xmlns:u="{service}">'
+                f'<InstanceID>0</InstanceID>{arguments}</u:{action}></s:Body></s:Envelope>')
+        session = async_get_clientsession(self.hass)
+        async with session.post(
+            f"http://{host}:60006/upnp/control/renderer_dvc/AVTransport",
+            data=body, headers={"Content-Type": "text/xml; charset=utf-8",
+                               "SOAPAction": f'"{service}#{action}"'},
+            timeout=ClientTimeout(total=timeout),
+        ) as response:
+            payload = await response.read()
+            try:
+                document = ElementTree.fromstring(payload)
+            except ElementTree.ParseError as err:
+                response.raise_for_status()
+                raise OutputRequestError(f"HEOS вернул некорректный ответ для {action}") from err
+            values = {node.tag.rsplit("}", 1)[-1]: node.text for node in document.iter()}
+            if "Fault" in values:
+                code = values.get("errorCode") or "?"
+                reason = values.get("errorDescription") or "ошибка AVTransport"
+                raise OutputRequestError(f"HEOS: {reason} (код {code}, {action})")
+            if action in ("Play", "Pause") and f"{action}Response" not in values:
+                raise OutputRequestError(f"HEOS не подтвердил команду {action}")
+            response.raise_for_status()
+        return values
 
     async def poll_heos(self, _now=None):
         if self._closed or self._polling_heos:
@@ -350,6 +367,21 @@ class DirectOutputs:
                 return
             if action == "stop":
                 route.active = False
+            if self.is_heos(route.entity_id) and action in ("pause", "toggle"):
+                if action == "toggle":
+                    status = await self.heos_request(route.entity_id, "GetTransportInfo")
+                    state = status.get("CurrentTransportState")
+                    if state == "PLAYING":
+                        action = "pause"
+                    elif state in ("PAUSED_PLAYBACK", "STOPPED"):
+                        action = "play"
+                    else:
+                        raise OutputRequestError(f"Состояние HEOS {state or 'неизвестно'}; переключение отменено")
+                if action == "pause":
+                    await self.heos_request(route.entity_id, "Pause", timeout=5)
+                else:
+                    await self.heos_request(route.entity_id, "Play", "<Speed>1</Speed>", timeout=5)
+                return
             actions = {"play":"media_play", "pause":"media_pause", "toggle":"media_play_pause",
                        "stop":"media_stop", "seek":"media_seek", "volume_set":"volume_set", "mute":"volume_mute"}
             if action not in actions:
@@ -400,7 +432,7 @@ class DirectOutputs:
                 "transport_polling": self.is_heos(route.entity_id),
                 "transport_entity": self.heos_leader(route.entity_id) if self.is_heos(route.entity_id) else route.entity_id,
                 "output_entity": route.entity_id, "input_source": route.source,
-                "source_list": list(dict.fromkeys([*getattr(self.station_entity(station), "source_list", []), route.source])),
+                "source_list": list(dict.fromkeys([*(getattr(self.receiver_entity(station), "source_list", None) or []), route.source])),
                 "title": (track or {}).get("title") or attrs.get("media_title"),
                 "artist": (track or {}).get("artists") or attrs.get("media_artist"),
                 "image": (track or {}).get("cover") or attrs.get("entity_picture"),

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import traceback
 from typing import Any
 
 from aiohttp import web
@@ -170,13 +172,18 @@ class StatusView(_BaseView):
             account = await service.account()
             return _json({"authorized": True, "account": account, "players": _players(request.app["hass"], service), "playback": _playback(service)})
         except Exception as err:
-            _LOGGER.error("Yandex Music status unavailable: %s", err)
+            frames = traceback.extract_tb(err.__traceback__)
+            location = " > ".join(
+                f"{os.path.basename(frame.filename)}:{frame.lineno}:{frame.name}"
+                for frame in frames
+            ) or "unknown"
+            _LOGGER.error("Yandex Music status unavailable (%s) at %s", type(err).__name__, location)
             return _json({
                 "authorized": False,
                 "account": None,
                 "players": _players(request.app["hass"], service),
                 "playback": _playback(service),
-                "error": str(err),
+                "error": "Не удалось получить состояние Яндекс Музыки",
             })
 
 
