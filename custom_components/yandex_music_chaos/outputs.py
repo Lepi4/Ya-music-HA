@@ -173,7 +173,12 @@ class DirectOutputs:
             "SOAPAction": f'"{service}#{action}"',
             "Connection": "close",
         }
-        transient_errors = (aiohttp.ClientConnectionError, aiohttp.ServerDisconnectedError, asyncio.TimeoutError)
+        transient_errors = (
+            getattr(aiohttp, "ClientConnectionError", OSError),
+            getattr(aiohttp, "ServerDisconnectedError", OSError),
+            asyncio.TimeoutError,
+        )
+        client_error = getattr(aiohttp, "ClientError", Exception)
         for attempt in range(2):
             try:
                 async with session.post(
@@ -202,7 +207,7 @@ class DirectOutputs:
                     await asyncio.sleep(0.15)
                     continue
                 raise OutputRequestError(f"Нет связи с HEOS ({action}): {err}") from err
-            except aiohttp.ClientError as err:
+            except client_error as err:
                 raise OutputRequestError(f"Нет связи с HEOS ({action}): {err}") from err
 
     async def _heos_transport(self, entity_id, action):
@@ -221,7 +226,9 @@ class DirectOutputs:
         leader = self.heos_leader(entity_id)
         feature = pause_flag if action == "pause" else play_flag
         service_action = "media_pause" if action == "pause" else "media_play"
-        if self._supports(leader, feature):
+        leader_state = self.hass.states.get(leader)
+        has_features = leader_state is not None and leader_state.attributes.get("supported_features") is not None
+        if not has_features or self._supports(leader, feature):
             try:
                 await self.call(service_action, leader)
                 return
@@ -306,9 +313,12 @@ class DirectOutputs:
             # observes the leader's unrelated/stopped transport instead.
             target = self.heos_leader(target)
         try:
-            from homeassistant.exceptions import HomeAssistantError, ServiceNotSupported
+            from homeassistant.exceptions import HomeAssistantError
         except ImportError:
             HomeAssistantError = ()
+        try:
+            from homeassistant.exceptions import ServiceNotSupported
+        except ImportError:
             ServiceNotSupported = ()
         try:
             await self.hass.services.async_call("media_player", action, {"entity_id": [target], **data}, blocking=True)
@@ -327,7 +337,7 @@ class DirectOutputs:
             if ServiceNotSupported and isinstance(err, ServiceNotSupported):
                 raise OutputRequestError(f"Плеер не поддерживает действие {action}") from err
             if self.is_heos(target) and HomeAssistantError and isinstance(err, HomeAssistantError):
-                raise OutputRequestError(f"HEOS: ошибка команды {action}: {err}") from err
+                raise OutputRequestError(f"HEOS transport action failed: {action}") from err
             raise
 
     def matches(self, route, state):
@@ -500,7 +510,7 @@ class DirectOutputs:
                 await self.service.radio.control_locked(station, action)
                 return
             if (not route.active and route.current
-                    and action in ("play", "toggle") and not self.is_heos(route.entity_id)):
+                    and (action == "play" or (action == "toggle" and not self.is_heos(route.entity_id)))):
                 await self.play(route, route.tracks, route.index)
                 return
             if action in ("next", "previous"):
@@ -512,7 +522,7 @@ class DirectOutputs:
             if self.is_heos(route.entity_id) and action in ("play", "pause", "toggle"):
                 state = None
                 restore_route = False
-                if action == "toggle" or (action == "play" and not route.active):
+                if action == "toggle":
                     try:
                         status = await self.heos_state(route)
                     except OutputRequestError:
@@ -520,52 +530,24 @@ class DirectOutputs:
                     except Exception as err:
                         raise OutputRequestError("Внешний HEOS-плеер недоступен; переключение отменено") from err
                     if not status:
-                        if action == "play" and not route.active and route.current:
+                        raise OutputRequestError("Внешний HEOS-плеер недоступен; переключение отменено")
+                    state = status.attributes.get("heos_transport_state")
+                    if state == "PLAYING":
+                        action = "pause"
+                    elif state == "PAUSED_PLAYBACK":
+                        action = "play"
+                        restore_route = not route.active and self.matches(route, status)
+                    elif state == "STOPPED":
+                        if not route.active and route.current:
                             if route.radio and station in self.service.radio.sessions:
                                 s = self.service.radio.sessions[station]
                                 await self.service.radio.control_locked(station, "select", index=s.index)
                                 return
                             await self.play(route, route.tracks, route.index, radio=False)
                             return
-                        raise OutputRequestError("Внешний HEOS-плеер недоступен; переключение отменено")
-                    state = status.attributes.get("heos_transport_state")
-                    if action == "play":
-                        if state in ("PLAYING", "TRANSITIONING"):
-                            if not route.active and self.matches(route, status):
-                                if route.radio and station not in self.service.radio.sessions:
-                                    route.radio = False
-                                route.active = True
-                                route.error = None
-                            return
-                        if state == "PAUSED_PLAYBACK":
-                            restore_route = not route.active and self.matches(route, status)
-                        elif state in ("STOPPED", "NO_MEDIA_PRESENT"):
-                            if route.current:
-                                if route.radio and station in self.service.radio.sessions:
-                                    s = self.service.radio.sessions[station]
-                                    await self.service.radio.control_locked(station, "select", index=s.index)
-                                    return
-                                await self.play(route, route.tracks, route.index, radio=False)
-                                return
+                        action = "play"
                     else:
-                        if state == "PLAYING":
-                            action = "pause"
-                        elif state == "PAUSED_PLAYBACK":
-                            action = "play"
-                            restore_route = not route.active and self.matches(route, status)
-                        elif state in ("STOPPED", "NO_MEDIA_PRESENT"):
-                            if route.active and not route.observed and time.monotonic() - route.started_at < 8:
-                                return
-                            if route.current:
-                                if route.radio and station in self.service.radio.sessions:
-                                    s = self.service.radio.sessions[station]
-                                    await self.service.radio.control_locked(station, "select", index=s.index)
-                                    return
-                                await self.play(route, route.tracks, route.index, radio=False)
-                                return
-                            action = "play"
-                        else:
-                            raise OutputRequestError(f"Состояние HEOS {state or 'неизвестно'}; переключение отменено")
+                        raise OutputRequestError(f"Состояние HEOS {state or 'неизвестно'}; переключение отменено")
                 was_inactive = not route.active
                 await self._heos_transport(route.entity_id, "pause" if action == "pause" else "play")
                 if action == "play" and was_inactive and route.current and restore_route:
@@ -594,27 +576,22 @@ class DirectOutputs:
             if route is None:
                 await self.service.radio.control_locked(station, "detach")
                 await self.call("media_stop", station)
-                entity = self.receiver_entity(station)
-                if getattr(entity, "sync_enabled", False):
-                    from custom_components.yandex_station.core.yandex_station import SOURCE_STATION
-                    await self.call("select_source", station, source=SOURCE_STATION)
+                from custom_components.yandex_station.core.yandex_station import SOURCE_STATION
+                await self.call("select_source", station, source=SOURCE_STATION)
                 return
             entity = self.station_entity(station)
             route.active = False  # A late EOF must not restart the queue.
             await self.service.radio.control_locked(station, "detach")
-            try:
-                await self.call("media_stop", route.entity_id)
-            except Exception as err:
-                _LOGGER.warning("Failed to stop external output %s: %s", route.entity_id, err)
+            await self.call("media_stop", route.entity_id)
             state = self.hass.states.get(station)
             if state and state.state in ("playing", "buffering"):
                 await self.call("media_stop", station)
             from custom_components.yandex_station.core.yandex_station import SOURCE_STATION
             await self.call("select_source", station, source=SOURCE_STATION)
-            self.routes.pop(station, None)
-            await self.save_preferences()
             if entity.sync_enabled:
                 raise OutputRequestError("Не удалось вернуть источник на Станцию")
+            self.routes.pop(station, None)
+            await self.save_preferences()
 
     def project(self, station, row):
         route = self.routes.get(station)
