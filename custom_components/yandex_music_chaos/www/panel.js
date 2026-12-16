@@ -1,6 +1,6 @@
 // hass.callApi already prefixes /api/.
 const API = "yandex_music_chaos/v1";
-const PANEL_VERSION = "0.4.9";
+const PANEL_VERSION = "0.5.0";
 
 class YandexMusicChaosPanel extends HTMLElement {
   constructor() {
