@@ -1,12 +1,15 @@
 // hass.callApi already prefixes /api/.
 const API = "yandex_music_chaos/v1";
 const PANEL_VERSION = "0.5.0";
+const SHUFFLE_OFF_SVG = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="17 2 21 6 17 10"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 22 3 18 7 14"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>';
+const SHUFFLE_ON_SVG = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>';
 
 class YandexMusicChaosPanel extends HTMLElement {
   constructor() {
     super();
     this.attachShadow({mode: "open"});
     this._directPreferences = new Map();
+    this._shufflePreferences = new Map();
   }
 
   querySelector(selector) { return this.shadowRoot.querySelector(selector); }
@@ -73,7 +76,7 @@ class YandexMusicChaosPanel extends HTMLElement {
       <button class="ym-input-source-button" data-action="input-source" aria-haspopup="dialog"><span class="ym-input-source-icon">⇄</span><span><small>Источник воспроизведения</small><strong id="ym-input-source-name">Загрузка…</strong></span><span class="ym-input-source-change">Сменить источник ▾</span></button>
       <section class="ym-player" aria-label="Управление выбранной колонкой">
         <div class="ym-now"><div class="ym-artwork"><span>♫</span><img id="ym-cover" alt="" hidden></div><div class="ym-now-copy"><span id="ym-player-name" class="ym-player-name">Выберите колонку</span><strong id="ym-now-title">Ничего не играет</strong><span id="ym-now-artist" class="ym-muted">Выберите музыку в библиотеке</span></div><button id="ym-like-current" class="ym-icon-button ym-like" data-like-id="" aria-label="Добавить в «Мне нравится»" aria-pressed="false" disabled>♡</button></div>
-        <div class="ym-transport"><div class="ym-controls"><button data-cmd="previous" aria-label="Предыдущий трек">⏮</button><button class="ym-play" data-cmd="toggle" aria-label="Воспроизвести">▶</button><button data-cmd="next" aria-label="Следующий трек">⏭</button><button data-cmd="stop" aria-label="Остановить">■</button></div><div class="ym-timeline"><span id="ym-position">0:00</span><input id="ym-seek" type="range" min="0" max="1" value="0" step="1" aria-label="Позиция трека" disabled><span id="ym-duration">0:00</span></div></div>
+        <div class="ym-transport"><div class="ym-controls"><button class="ym-shuffle" data-cmd="shuffle" aria-label="По порядку — включить перемешивание" title="По порядку — нажмите, чтобы перемешивать" aria-pressed="false">${SHUFFLE_OFF_SVG}</button><button data-cmd="previous" aria-label="Предыдущий трек">⏮</button><button class="ym-play" data-cmd="toggle" aria-label="Воспроизвести">▶</button><button data-cmd="next" aria-label="Следующий трек">⏭</button><button data-cmd="stop" aria-label="Остановить">■</button></div><div class="ym-timeline"><span id="ym-position">0:00</span><input id="ym-seek" type="range" min="0" max="1" value="0" step="1" aria-label="Позиция трека" disabled><span id="ym-duration">0:00</span></div></div>
         <div class="ym-player-actions"><button class="ym-action" data-action="sources" aria-haspopup="dialog">▣ <span>Куда воспроизводить<small id="ym-target-label">Выберите колонку</small></span></button><button class="ym-icon-button" data-action="queue" aria-label="Открыть очередь" title="Очередь">☷</button></div>
         <div class="ym-volume"><button class="ym-icon-button" data-cmd="mute" aria-label="Выключить звук">♪</button><input id="ym-volume" type="range" min="0" max="1" step="0.01" value="0" aria-label="Громкость выбранной колонки" disabled><output id="ym-volume-value">—</output></div>
         <div class="ym-wave-actions"><button class="ym-action ym-wave-action" data-action="track-wave" aria-label="Волна по текущему треку" title="Волна по текущему треку">◉ <span>Волна по треку</span></button><button class="ym-action ym-wave-action" data-action="genre-wave" aria-label="Волна по жанру текущего трека" title="Волна по жанру текущего трека">♫ <span>Волна по жанру</span></button></div>
@@ -243,6 +246,13 @@ class YandexMusicChaosPanel extends HTMLElement {
       const data = await this.api("/players");
       this._players = data.players || [];
       if (radioRevision === this._radioRevision) this._radioSessions = data.playback?.radio || {};
+      for (const p of this._players) {
+        if (!p.direct_output) continue;
+        const q = this._stationQueues.get(p.entity_id);
+        if (q && q.queue_rev === p.queue_rev && typeof p.queue_index === "number" && p.queue_index >= 0 && p.queue_index < q.tracks.length) {
+          q.index = p.queue_index;
+        }
+      }
       this.syncPlayerStates();
       this.updateNowPlaying();
       this.renderTargets();
@@ -584,6 +594,26 @@ class YandexMusicChaosPanel extends HTMLElement {
     mute.classList.toggle("active", !!player?.muted);
     mute.setAttribute("aria-label", player?.muted ? "Включить звук" : "Выключить звук");
     this.querySelectorAll(".ym-controls button").forEach(button => { button.disabled = disabled; });
+    const radio = this._radioSessions[player?.entity_id];
+    const shuffleBtn = this.querySelector('[data-cmd="shuffle"]');
+    if (shuffleBtn) {
+      const shuffleOn = player?.direct_output ? Boolean(player.shuffle) : this._getShuffle(player?.entity_id);
+      const radioActive = Boolean(radio?.active);
+      shuffleBtn.disabled = disabled || radioActive;
+      shuffleBtn.classList.toggle("active", shuffleOn);
+      shuffleBtn.setAttribute("aria-pressed", String(shuffleOn));
+      shuffleBtn.innerHTML = shuffleOn ? SHUFFLE_ON_SVG : SHUFFLE_OFF_SVG;
+      if (radioActive) {
+        shuffleBtn.title = "Перемешивание недоступно для Моей волны";
+        shuffleBtn.setAttribute("aria-label", "Перемешивание недоступно для Моей волны");
+      } else if (shuffleOn) {
+        shuffleBtn.title = "Перемешивать — нажмите, чтобы играть по порядку";
+        shuffleBtn.setAttribute("aria-label", "Перемешивать — включить по порядку");
+      } else {
+        shuffleBtn.title = "По порядку — нажмите, чтобы перемешивать";
+        shuffleBtn.setAttribute("aria-label", "По порядку — включить перемешивание");
+      }
+    }
     const play = this.querySelector('[data-cmd="toggle"]');
     const playing = ["playing", "buffering"].includes(player?.state);
     play.textContent = playing ? "❚❚" : "▶";
@@ -596,7 +626,6 @@ class YandexMusicChaosPanel extends HTMLElement {
     this.renderLikeButtons();
     this.querySelector('[data-action="track-wave"]').disabled = disabled || !hasTrackId || this._radioBusy;
     this.querySelector('[data-action="genre-wave"]').disabled = disabled || !hasTrackId || this._radioBusy;
-    const radio = this._radioSessions[player?.entity_id];
     const radioStatus = this.querySelector("#ym-radio-status");
     radioStatus.hidden = !radio && !player?.output_error;
     radioStatus.textContent = player?.output_error || (radio ? radio.error || radio.feedback_error || (radio.station.startsWith("track:") ? "Волна по треку · очередь продолжает Home Assistant" : "Моя волна · очередь продолжает Home Assistant") : "");
@@ -695,7 +724,35 @@ class YandexMusicChaosPanel extends HTMLElement {
     return this.hass.callApi("POST", `services/media_player/${service}`, {entity_id:[this._selectedPlayerId], ...data});
   }
 
-  async playTracks(tracks, index, targets = this._targets) {
+  _getShuffle(id) {
+    if (!id) return false;
+    if (this._shufflePreferences.has(id)) return this._shufflePreferences.get(id);
+    let stored = false;
+    try { stored = localStorage.getItem(`ym-chaos.shuffle.${id}`) === "true"; } catch (_) {}
+    this._shufflePreferences.set(id, stored);
+    return stored;
+  }
+
+  _setShuffle(id, enabled) {
+    if (!id) return;
+    this._shufflePreferences.set(id, Boolean(enabled));
+    try { localStorage.setItem(`ym-chaos.shuffle.${id}`, String(Boolean(enabled))); } catch (_) {}
+  }
+
+  _buildQueueOrder(count, currentOrigIdx, shuffle) {
+    if (count <= 0) return {order: [], index: -1};
+    const valid = currentOrigIdx != null && currentOrigIdx >= 0 && currentOrigIdx < count;
+    if (!shuffle) return {order: Array.from({length: count}, (_, i) => i), index: valid ? currentOrigIdx : -1};
+    const rest = [];
+    for (let i = 0; i < count; i++) if (!valid || i !== currentOrigIdx) rest.push(i);
+    for (let i = rest.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [rest[i], rest[j]] = [rest[j], rest[i]];
+    }
+    return valid ? {order: [currentOrigIdx, ...rest], index: 0} : {order: rest, index: -1};
+  }
+
+  async playTracks(tracks, index, targets = this._targets, {preserveOrder = false, randomStart = false} = {}) {
     if (!tracks[index] || this._sending) return;
     const allowed = targets.filter(id => this.stations().some(p => p.entity_id === id && !["unavailable", "unknown"].includes(p.state)));
     if (!allowed.length) { this.showError("Выберите доступную Яндекс-колонку сверху"); return; }
@@ -703,16 +760,42 @@ class YandexMusicChaosPanel extends HTMLElement {
     this.clearError();
     try {
       for (const id of allowed) if (this._radioSessions[id]) await this.radioControl("detach", id);
-      if (allowed.some(id=>this._players.find(p=>p.entity_id===id)?.direct_output)) {
-        await this.api('/playback',{method:'POST',body:{targets:allowed,queue:tracks,index}});
-      } else {
-        // Native playback remains unchanged when direct output is not selected.
-        await this.media("play_media", {entity_id:allowed, media_content_id:String(tracks[index].id), media_content_type:"track"});
+      const directIds = allowed.filter(id => this._players.find(p => p.entity_id === id)?.direct_output);
+      const nativeIds = allowed.filter(id => !directIds.includes(id));
+      if (directIds.length) {
+        const pb = await this.api('/playback', {method: 'POST', body: {targets: directIds, queue: tracks, index, random_start: randomStart}});
+        if (pb?.queues) {
+          for (const [qid, qval] of Object.entries(pb.queues)) this._stationQueues.set(qid, qval);
+        }
       }
-      allowed.forEach(id => {
-        this._stationQueues.set(id, {tracks, index});
-        this._stationTargets.set(id, [...allowed]);
-      });
+      if (nativeIds.length) {
+        const prepared = new Map();
+        for (const id of nativeIds) {
+          if (preserveOrder) {
+            const existing = this._stationQueues.get(id);
+            const orig = existing?.originalTracks?.length ? existing.originalTracks : tracks;
+            const ord = existing?.order?.length === tracks.length ? existing.order : Array.from({length: tracks.length}, (_, i) => i);
+            prepared.set(id, {originalTracks: orig, order: ord, tracks, index});
+          } else {
+            const shuf = this._getShuffle(id);
+            const startIdx = (shuf && randomStart && tracks.length > 1) ? Math.floor(Math.random() * tracks.length) : index;
+            const {order, index: playIdx} = this._buildQueueOrder(tracks.length, startIdx, shuf);
+            prepared.set(id, {originalTracks: [...tracks], order, tracks: order.map(i => tracks[i]), index: playIdx});
+          }
+        }
+        const trackIds = new Set([...prepared.values()].map(q => String(q.tracks[q.index].id)));
+        if (trackIds.size === 1) {
+          const first = prepared.get(nativeIds[0]);
+          await this.media("play_media", {entity_id: nativeIds, media_content_id: String(first.tracks[first.index].id), media_content_type: "track"});
+        } else {
+          for (const id of nativeIds) {
+            const q = prepared.get(id);
+            await this.media("play_media", {entity_id: [id], media_content_id: String(q.tracks[q.index].id), media_content_type: "track"});
+          }
+        }
+        for (const [id, q] of prepared) this._stationQueues.set(id, q);
+      }
+      allowed.forEach(id => { this._stationTargets.set(id, [...allowed]); });
       if (!allowed.includes(this._selectedPlayerId)) this.selectStation(allowed[0]);
       this.notice(`Воспроизведение: ${allowed.map(id => this.stations().find(p => p.entity_id === id)?.name).join(", ")}`);
       await this.refreshPlayers();
@@ -725,6 +808,27 @@ class YandexMusicChaosPanel extends HTMLElement {
     if (!player || ["unavailable", "unknown"].includes(player.state)) return;
     this.clearError();
     try {
+      if (action === "shuffle") {
+        if (this._radioSessions[player.entity_id]?.active) return;
+        if (player.direct_output) {
+          const res = await this.api('/outputs/command', {method: 'POST', body: {entity_id: player.entity_id, action: 'shuffle', enabled: !player.shuffle}});
+          if (res?.queue) this._stationQueues.set(player.entity_id, res.queue);
+          await this.refreshPlayers();
+          return;
+        }
+        const nextShuffle = !this._getShuffle(player.entity_id);
+        this._setShuffle(player.entity_id, nextShuffle);
+        const q = this._stationQueues.get(player.entity_id);
+        if (q?.tracks?.length) {
+          const orig = q.originalTracks?.length ? q.originalTracks : q.tracks;
+          const ord = q.order?.length === q.tracks.length ? q.order : Array.from({length: q.tracks.length}, (_, i) => i);
+          const origIdx = (q.index >= 0 && q.index < ord.length) ? ord[q.index] : null;
+          const {order, index} = this._buildQueueOrder(orig.length, origIdx, nextShuffle);
+          this._stationQueues.set(player.entity_id, {originalTracks: orig, order, tracks: order.map(i => orig[i]), index});
+        }
+        this.updateNowPlaying();
+        return;
+      }
       if (action === "stop") {
         await this.api('/outputs/command',{method:'POST',body:{entity_id:player.entity_id,action}});
         this._stationQueues.delete(player.entity_id);
@@ -750,7 +854,7 @@ class YandexMusicChaosPanel extends HTMLElement {
         const current = queue?.tracks[queue.index];
         if (queue && (String(player.media_id || "") === String(current.id) || player.title === current.title)) {
           const index = (queue.index + (action === "next" ? 1 : -1) + queue.tracks.length) % queue.tracks.length;
-          await this.playTracks(queue.tracks, index, [player.entity_id]); return;
+          await this.playTracks(queue.tracks, index, [player.entity_id], {preserveOrder: true}); return;
         }
       }
       const services = {next:"media_next_track", previous:"media_previous_track", toggle:"media_play_pause", stop:"media_stop", seek:"media_seek", volume_set:"volume_set", mute:"volume_mute"};
@@ -799,9 +903,22 @@ class YandexMusicChaosPanel extends HTMLElement {
     finally { button.disabled = false; }
   }
 
-  openQueue() {
-    const radio = this._radioSessions[this._selectedPlayerId];
-    const queue = radio || this._stationQueues.get(this._selectedPlayerId);
+  async openQueue() {
+    const id = this._selectedPlayerId;
+    const player = this.activePlayer();
+    const radio = this._radioSessions[id];
+    if (!radio && player?.direct_output) {
+      const cached = this._stationQueues.get(id);
+      if (!cached || cached.queue_rev !== player.queue_rev) {
+        try {
+          const qdata = await this.api(`/outputs/queue?station=${encodeURIComponent(id)}`);
+          if (id !== this._selectedPlayerId) return;
+          if (qdata?.tracks?.length) this._stationQueues.set(id, qdata);
+          else this._stationQueues.delete(id);
+        } catch (_) {}
+      }
+    }
+    const queue = radio || this._stationQueues.get(id);
     this.querySelector("#ym-queue-title").textContent = `Очередь · ${this.activePlayer()?.name || ""}`;
     this.querySelector("#ym-queue-content").innerHTML = (radio ? `<p class="ym-muted">Бесконечная волна · следующие треки подгружаются автоматически.</p>${radio.error ? `<p role="alert">${escapeHtml(radio.error)}</p>` : ""}${radio.feedback_error ? `<p role="alert">${escapeHtml(radio.feedback_error)}</p>` : ""}` : "") + (queue?.tracks.length ? queue.tracks.map((track,index) => `<button data-queue-index="${index}" class="ym-queue-item ${index === queue.index ? "active" : ""}"><span>${index === queue.index ? "▶" : index+1}</span><span>${escapeHtml(track.title)}<small>${escapeHtml(track.artists || "")}</small></span></button>`).join("") : '<p class="ym-muted">Очередью управляет колонка. Выберите трек или плейлист в библиотеке, чтобы открыть его очередь здесь.</p>');
     this._queueContext = this._selectedPlayerId;
@@ -941,7 +1058,8 @@ class YandexMusicChaosPanel extends HTMLElement {
       const id = this._queueContext;
       if (id !== this._selectedPlayerId) return;
       if (this._radioSessions[id]) this.radioControl("select", id, Number(queued.dataset.queueIndex)).catch(error => this.showError(error));
-      else this.playTracks(this._stationQueues.get(id).tracks, Number(queued.dataset.queueIndex), [id]).catch(() => {});
+      else if (this.activePlayer()?.direct_output) this.command("select", {index: Number(queued.dataset.queueIndex)});
+      else this.playTracks(this._stationQueues.get(id).tracks, Number(queued.dataset.queueIndex), [id], {preserveOrder: true}).catch(() => {});
       return;
     }
     const playlist = event.target.closest("[data-playlist-uid]");
@@ -959,7 +1077,7 @@ class YandexMusicChaosPanel extends HTMLElement {
     if (action === "more-books") this.moreBooks();
     if (action === "close-dialog") event.target.closest("dialog").close();
     if (action === "search") this.search();
-    if (action === "play-all") this.playTracks(this._tracks, 0).catch(() => {});
+    if (action === "play-all") this.playTracks(this._tracks, 0, this._targets, {randomStart: true}).catch(() => {});
     if (action === "start-wave") this.startWave();
     if (action === "track-wave") this.startWave(true, undefined, "track");
     if (action === "genre-wave") this.startWave(true, undefined, "genre");
@@ -973,7 +1091,7 @@ const CSS = `
 *{box-sizing:border-box}button,input{font:inherit}button{cursor:pointer;color:inherit;touch-action:manipulation}button:disabled{cursor:default;opacity:.4}button:focus-visible,input:focus-visible{outline:2px solid var(--ym-primary);outline-offset:3px}h1,h2,p{margin:0}h1{font-size:26px;font-weight:600}h2{font-size:19px;font-weight:600}strong{font-weight:500}input[type=range]{accent-color:var(--ym-primary);min-height:44px;cursor:pointer;touch-action:pan-y}input[type=checkbox]{accent-color:var(--ym-primary);width:21px;height:21px;flex:none}.hidden,[hidden]{display:none!important}.ym-muted{color:#a6a6a6}
 .ym-shell{height:100%;display:grid;grid-template-columns:216px minmax(0,1fr);background:#181818}.ym-sidebar{display:flex;flex-direction:column;padding:24px 12px;overflow:auto;background:#232323;border-right:1px solid #333}.ym-brand{display:flex;align-items:center;gap:10px;padding:0 8px 24px;font-size:17px;font-weight:600}.ym-brand-mark{width:34px;height:34px;background:var(--ym-primary);color:#fff;border-radius:50%;display:grid;place-items:center;font-size:24px;flex:none}.ym-version{display:block;font-size:10px;color:#999;font-weight:400}.ym-nav-caption{padding:20px 14px 8px;color:#a0a0a0;font-size:12px}.ym-nav{display:flex;align-items:center;gap:14px;border:0;border-radius:7px;min-height:48px;padding:10px 14px;text-align:left;background:transparent;color:#ddd}.ym-nav>span{width:24px;font-size:24px;text-align:center}.ym-nav:hover{background:#303030}.ym-nav.active{background:#03a9f420;color:#29b6f6}.ym-account{margin-top:auto;padding:24px 14px 0;font-size:12px;color:#999;overflow-wrap:anywhere}
 .ym-workspace{display:grid;grid-template-rows:auto minmax(0,1fr);min-width:0;min-height:0}.ym-player-area{padding:16px 24px 0;background:#202020;border-bottom:1px solid #363636;min-width:0;max-height:52vh;overflow:auto}.ym-stations-heading{display:flex;align-items:center;gap:16px;margin-bottom:10px}.ym-stations-heading h2{font-size:15px}.ym-stations-heading>span{font-size:12px;color:#999}.ym-stations{display:flex;gap:8px;overflow-x:auto;padding:2px 2px 8px;scrollbar-width:thin;scroll-snap-type:x proximity}.ym-station{display:flex;align-items:center;gap:10px;flex:1 0 180px;max-width:330px;min-width:0;min-height:64px;border:1px solid #404040;border-radius:9px;background:#292929;padding:10px 12px;text-align:left;scroll-snap-align:start}.ym-station.selected{border-color:var(--ym-primary);background:#03a9f412}.ym-speaker-icon{font-size:27px;color:#aaa}.ym-station.selected .ym-speaker-icon,.ym-selected-mark{color:var(--ym-primary)}.ym-station-copy{flex:1;min-width:0}.ym-station-copy strong,.ym-station-copy small{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.ym-station-copy small{font-size:11px;color:#aaa;margin-top:4px}.ym-station-copy i{display:inline-block;width:6px;height:6px;border-radius:50%;background:#777;margin-right:5px}.ym-station.playing .ym-station-copy i{background:#4caf50}.ym-station.playing{box-shadow:inset 0 3px #4caf50}
-.ym-player{display:grid;grid-template-columns:minmax(180px,1fr) minmax(180px,1fr) auto;gap:8px 18px;padding:12px 0 10px}.ym-now{display:flex;align-items:center;gap:12px;min-width:0}.ym-artwork{position:relative;width:64px;height:64px;flex:none;background:#333;border-radius:7px;display:grid;place-items:center;color:#999;font-size:30px;overflow:hidden}.ym-artwork img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}.ym-now-copy{min-width:0;flex:1}.ym-now-copy>span,.ym-now-copy>strong{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ym-now-copy>strong{font-size:16px;margin:2px 0}.ym-now-copy>.ym-muted{font-size:12px}.ym-player-name{font-size:11px;color:#29b6f6}.ym-transport{min-width:0;align-self:center}.ym-controls{display:flex;align-items:center;justify-content:center;gap:6px}.ym-controls button,.ym-icon-button{border:0;background:transparent;width:44px;height:44px;min-width:44px;display:inline-grid;place-items:center;border-radius:50%;font-size:20px}.ym-controls button:hover,.ym-icon-button:hover{background:#ffffff12}.ym-controls .ym-play{background:var(--ym-primary);color:#fff;width:48px;height:48px;font-size:23px}.ym-icon-button.active{color:#29b6f6;background:#03a9f420}.ym-timeline{display:flex;align-items:center;gap:8px;color:#aaa;font-size:10px;height:32px}.ym-timeline input{flex:1;min-width:0;width:100%;margin:0}.ym-timeline span{font-variant-numeric:tabular-nums}.ym-player-actions{display:flex;align-items:center;gap:4px}.ym-action{display:flex;align-items:center;gap:8px;text-align:left;min-height:48px;border:0;background:transparent;border-radius:7px;padding:6px 8px;color:#ddd}.ym-action:hover{background:#ffffff0b}.ym-action>span{font-size:12px;max-width:180px}.ym-action small{display:block;color:#29b6f6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:170px;font-size:11px}.ym-volume{grid-column:1/-1;display:flex;align-items:center;gap:8px;border-top:1px solid #ffffff09;padding-top:2px;min-width:0}.ym-volume label{font-size:11px;color:#aaa;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:260px}.ym-volume input{width:180px;min-width:80px;margin:0}.ym-mobile-stop{display:none}.ym-volume output{font-size:11px;color:#aaa;width:36px;font-variant-numeric:tabular-nums}
+.ym-player{display:grid;grid-template-columns:minmax(180px,1fr) minmax(180px,1fr) auto;gap:8px 18px;padding:12px 0 10px}.ym-now{display:flex;align-items:center;gap:12px;min-width:0}.ym-artwork{position:relative;width:64px;height:64px;flex:none;background:#333;border-radius:7px;display:grid;place-items:center;color:#999;font-size:30px;overflow:hidden}.ym-artwork img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}.ym-now-copy{min-width:0;flex:1}.ym-now-copy>span,.ym-now-copy>strong{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ym-now-copy>strong{font-size:16px;margin:2px 0}.ym-now-copy>.ym-muted{font-size:12px}.ym-player-name{font-size:11px;color:#29b6f6}.ym-transport{min-width:0;align-self:center}.ym-controls{display:flex;align-items:center;justify-content:center;gap:6px}.ym-controls button,.ym-icon-button{border:0;background:transparent;width:44px;height:44px;min-width:44px;display:inline-grid;place-items:center;border-radius:50%;font-size:20px}.ym-controls button:hover,.ym-icon-button:hover{background:#ffffff12}.ym-controls .ym-play{background:var(--ym-primary);color:#fff;width:48px;height:48px;font-size:23px}.ym-controls button.active,.ym-icon-button.active{color:#29b6f6;background:#03a9f420}.ym-timeline{display:flex;align-items:center;gap:8px;color:#aaa;font-size:10px;height:32px}.ym-timeline input{flex:1;min-width:0;width:100%;margin:0}.ym-timeline span{font-variant-numeric:tabular-nums}.ym-player-actions{display:flex;align-items:center;gap:4px}.ym-action{display:flex;align-items:center;gap:8px;text-align:left;min-height:48px;border:0;background:transparent;border-radius:7px;padding:6px 8px;color:#ddd}.ym-action:hover{background:#ffffff0b}.ym-action>span{font-size:12px;max-width:180px}.ym-action small{display:block;color:#29b6f6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:170px;font-size:11px}.ym-volume{grid-column:1/-1;display:flex;align-items:center;gap:8px;border-top:1px solid #ffffff09;padding-top:2px;min-width:0}.ym-volume label{font-size:11px;color:#aaa;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:260px}.ym-volume input{width:180px;min-width:80px;margin:0}.ym-mobile-stop{display:none}.ym-volume output{font-size:11px;color:#aaa;width:36px;font-variant-numeric:tabular-nums}
 .ym-main{min-height:0;overflow:auto;overscroll-behavior:contain;padding:24px;min-width:0}.ym-header{display:flex;align-items:center;justify-content:space-between;gap:20px;margin-bottom:24px}.ym-search{display:flex;align-items:center;gap:8px;background:#292929;border:1px solid #404040;border-radius:8px;min-width:220px;max-width:440px;flex:1;padding-left:12px}.ym-search>span{font-size:24px;color:#aaa}.ym-search input{width:100%;min-width:0;min-height:44px;border:0;background:transparent;color:#eee;outline:none;font-size:14px}.ym-search button{align-self:stretch;border:0;border-left:1px solid #404040;background:transparent;padding:0 12px;color:#29b6f6;border-radius:0 7px 7px 0}.ym-error{padding:12px 16px;background:#572326;color:#ffcdd2;border-radius:7px;margin-bottom:16px}.ym-notice{padding:10px 14px;background:#03a9f415;color:#81d4fa;border-radius:7px;margin-bottom:12px}.ym-loading,.ym-empty{padding:24px;color:#aaa;text-align:center}.ym-wave-banner{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:20px;border-radius:10px;background:linear-gradient(120deg,#0d4770,#283457);margin-bottom:28px}.ym-wave-banner p{color:#b4cddd;font-size:13px;margin-top:4px}.ym-primary,.ym-secondary{min-height:44px;min-width:44px;border:0;border-radius:22px;padding:10px 20px;background:var(--ym-primary);color:#fff;font-weight:500}.ym-secondary{background:#393939}.ym-primary:hover{filter:brightness(1.1)}.ym-shelf{margin-bottom:28px}.ym-section-head{display:flex;align-items:center;justify-content:space-between;margin:20px 0 14px;gap:12px}.ym-link{background:transparent;border:0;color:#29b6f6;min-height:44px}.ym-card-row{display:grid;grid-auto-flow:column;grid-auto-columns:160px;gap:16px;overflow:auto;scroll-snap-type:x proximity;scrollbar-width:thin;padding-bottom:8px}.ym-card-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:20px}.ym-card{background:transparent;border:0;padding:0;text-align:left;min-width:0;scroll-snap-align:start}.ym-card-art{aspect-ratio:1;position:relative;overflow:hidden;border-radius:8px;background:linear-gradient(135deg,#315975,#364053);display:grid;place-items:center;font-size:48px;color:#a5c7df}.ym-card-art img{width:100%;height:100%;object-fit:cover}.ym-card>strong{display:block;font-size:14px;margin-top:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.ym-card>small{display:block;color:#999;margin-top:3px;font-size:12px}.ym-card-play{position:absolute;bottom:10px;right:10px;background:var(--ym-primary);color:#fff;border-radius:50%;width:40px;height:40px;font-size:18px;display:grid;place-items:center;opacity:0;transition:opacity .15s}.ym-card:hover .ym-card-play,.ym-card:focus-visible .ym-card-play{opacity:1}.ym-list-toolbar{display:flex;align-items:center;justify-content:space-between;margin:0 0 16px;color:#999}.ym-track{display:grid;grid-template-columns:28px 44px minmax(0,1fr) 44px 24px;align-items:center;gap:12px;width:100%;min-height:60px;background:transparent;border:0;border-bottom:1px solid #ffffff06;border-radius:5px;padding:6px;text-align:left}.ym-track:hover{background:#ffffff09}.ym-track-number,.ym-track-time{font-size:12px;color:#999}.ym-track-art{width:44px;height:44px;background:#333;border-radius:4px;overflow:hidden;display:grid;place-items:center;color:#888}.ym-track-art img{width:100%;height:100%;object-fit:cover}.ym-track-main{min-width:0}.ym-track-main strong,.ym-track-main small{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.ym-track-main small{font-size:12px;color:#999;margin-top:3px}.ym-track-play{color:var(--ym-primary);opacity:0}.ym-track:hover .ym-track-play{opacity:1}
 .ym-dialog{color:#eee;background:#272727;border:1px solid #444;border-radius:14px;padding:22px;width:min(460px,calc(100% - 24px));max-height:85dvh;overflow:auto;overscroll-behavior:contain;box-shadow:0 16px 80px #0008}.ym-dialog::backdrop{background:#0009}.ym-dialog-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}.ym-dialog>p{font-size:13px;margin:10px 0 16px}.ym-source-option{display:flex;align-items:center;gap:12px;min-height:70px;padding:10px 4px;border-bottom:1px solid #3c3c3c;cursor:pointer}.ym-source-option>span{min-width:0}.ym-source-option strong,.ym-source-option small{display:block}.ym-source-option small{color:#999;font-size:12px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;max-width:310px}#ym-input-source-dialog .ym-source-option small{white-space:normal;overflow:visible;text-overflow:clip;max-width:none;line-height:1.4}#ym-input-source-dialog .ym-source-option strong{font-size:14px}.ym-inline-error{color:#ef9a9a}.ym-dialog-buttons{display:flex;flex-direction:column;gap:10px;margin-top:20px}.ym-queue-item{display:flex;align-items:center;gap:12px;background:transparent;border:0;border-bottom:1px solid #333;width:100%;min-height:60px;text-align:left;padding:8px}.ym-queue-item.active{color:#29b6f6}.ym-queue-item small{display:block;color:#999;font-size:12px}
 @media(max-width:1100px){.ym-shell{grid-template-columns:190px minmax(0,1fr)}.ym-player{grid-template-columns:minmax(160px,1fr) auto}.ym-player-actions{grid-column:1;grid-row:2}.ym-volume{grid-column:2;grid-row:2;border:0;padding:0}.ym-volume label{display:none}.ym-volume input{width:110px}.ym-player-area{padding:12px 18px 0}.ym-main{padding:20px}}
@@ -1006,7 +1124,7 @@ const CSS = `
   .ym-now-copy>strong{margin:0;font-size:13px}
   .ym-now-copy>.ym-muted{display:block;font-size:11px}
   .ym-transport{display:contents}
-  .ym-controls{grid-column:1;grid-row:2;gap:16px;min-width:0}
+  .ym-controls{grid-column:1;grid-row:2;gap:10px;min-width:0}
   .ym-controls [data-cmd=stop]{display:inline-grid}
   .ym-controls button{flex:none}
   .ym-timeline{grid-column:1;grid-row:3;height:44px}

@@ -583,6 +583,82 @@ class DirectOutputTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('one',self.outputs.routes)
         self.assertEqual(self.helper.calls,[])
 
+    async def test_shuffle_mid_playback_and_infinite_loop_without_duplicates_bug(self):
+        await self.select()
+        tracks=[{"id":"1","title":"One","artists":"A","duration":60},
+                {"id":"2","title":"Two","artists":"A","duration":60},
+                {"id":"1","title":"One Dup","artists":"A","duration":60},
+                {"id":"4","title":"Four","artists":"A","duration":60}]
+        await self.outputs.playlist("one",tracks,2)
+        route=self.outputs.routes["one"]
+        self.assertEqual(route.index,2)
+        self.assertEqual(route.current["title"],"One Dup")
+        calls_before=len(self.helper.calls)
+        with patch.object(self.outputs.__class__._build_order.__globals__["random"],"shuffle",lambda xs: xs.reverse()):
+            await self.outputs.command("one","shuffle",{"enabled":True})
+        self.assertEqual(len(self.helper.calls),calls_before)
+        self.assertTrue(route.shuffle)
+        self.assertEqual(route.index,0)
+        self.assertEqual(route.current["title"],"One Dup")
+        self.assertEqual([t["title"] for t in route.tracks],["One Dup","Four","Two","One"])
+        # Advance via EOF and wrap infinitely at the end
+        await self.event(None,self.state(pos=59))
+        await self.event(self.state(pos=60),self.state("","idle"))
+        self.assertEqual(route.index,1)
+        self.assertEqual(route.current["title"],"Four")
+        await self.outputs.command("one","select",{"index":3})
+        self.assertEqual(route.index,3)
+        await self.event(None,self.state(pos=59))
+        with patch.object(self.outputs.__class__._build_order.__globals__["random"],"shuffle",lambda xs: None):
+            await self.event(self.state(pos=60),self.state("","idle"))
+        self.assertTrue(route.active)
+        self.assertEqual(route.index,0)
+        # Toggle back to sequential: restores exact duplicate index 2 without calling play_media
+        calls_before=len(self.helper.calls)
+        playing_title=route.current["title"]
+        playing_pos=route.order[route.index]
+        await self.outputs.command("one","shuffle",{"enabled":False})
+        self.assertEqual(len(self.helper.calls),calls_before)
+        self.assertFalse(route.shuffle)
+        self.assertEqual(route.index,playing_pos)
+        self.assertEqual(route.current["title"],playing_title)
+        # Sequential next/previous and EOF wrap infinitely
+        await self.outputs.command("one","select",{"index":3})
+        await self.outputs.command("one","next",{})
+        self.assertEqual(route.index,0)
+        await self.outputs.command("one","previous",{})
+        self.assertEqual(route.index,3)
+
+    async def test_shuffle_edge_cases_validation_and_persistence(self):
+        writes=[]
+        async def save(data):writes.append(data)
+        self.outputs.preference_store=NS(async_save=save)
+        await self.select()
+        route=self.outputs.routes["one"]
+        # Empty queue shuffle + persistence
+        await self.outputs.command("one","shuffle",{"enabled":True})
+        self.assertTrue(route.shuffle)
+        self.assertEqual(writes[-1]["one"]["shuffle"],True)
+        restored=self.outputs.__class__(self.service)
+        restored.restore_preferences({"media_player.one":{"source":"Ext","entity_id":"media_player.ext","shuffle":True}})
+        self.assertTrue(restored.routes["media_player.one"].shuffle)
+        self.assertEqual(restored.routes["media_player.one"].tracks,[])
+        # Invalid enabled type
+        with self.assertRaises(RuntimeError):
+            await self.outputs.command("one","shuffle",{"enabled":"false"})
+        # Rollback on play() failure does not mutate route.shuffle
+        self.helper.fail_play=True
+        with self.assertRaises(RuntimeError):
+            await self.outputs.playlist("one",[{"id":"1","title":"T1","artists":"A","duration":60}],0,shuffle=False)
+        self.assertTrue(route.shuffle)
+        self.helper.fail_play=False
+        # Radio blocks shuffle and select
+        route.radio=True
+        with self.assertRaises(RuntimeError):
+            await self.outputs.command("one","shuffle",{"enabled":False})
+        with self.assertRaises(RuntimeError):
+            await self.outputs.command("one","select",{"index":0})
+
 
 if __name__ == "__main__":
     unittest.main()

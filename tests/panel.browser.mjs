@@ -586,7 +586,40 @@ try {
     assert.equal(await touchPage.locator('#ym-now-title').textContent(),'Station Two song');
     await touchPage.locator('[data-station="media_player.one"]').tap();
     assert.equal(await touchPage.locator('#ym-now-title').textContent(),'Station One song');
+    // Verify shuffle button on native station & 320px/390px mobile controls layout
+    const shuffleBtn=touchPage.locator('[data-cmd="shuffle"]');
+    assert.equal(await shuffleBtn.getAttribute('aria-pressed'),'false');
+    await shuffleBtn.tap();
+    assert.equal(await shuffleBtn.getAttribute('aria-pressed'),'true');
+    const fits390=await touchPage.evaluate(()=>{const c=document.querySelector('yandex-music-chaos-panel').shadowRoot.querySelector('.ym-controls');return c.scrollWidth<=c.clientWidth;});
+    assert.ok(fits390,'Controls overflowed at 390px');
+    await touchPage.setViewportSize({width:320,height:640});
+    const fits320=await touchPage.evaluate(()=>{const c=document.querySelector('yandex-music-chaos-panel').shadowRoot.querySelector('.ym-controls');return c.scrollWidth<=c.clientWidth;});
+    assert.ok(fits320,'Controls overflowed at 320px');
     await touchContext.close();
+  }
+  if(!live) {
+    // Verify direct_output shuffle command & radio disable state
+    const shuf=page.locator('[data-cmd="shuffle"]');
+    assert.equal(await shuf.getAttribute('aria-pressed'),'false');
+    await page.evaluate(()=>{
+      const el=document.querySelector('yandex-music-chaos-panel');
+      el._players=el._players.map(p=>p.entity_id===el._selectedPlayerId?{...p,direct_output:true,shuffle:false,queue_rev:1}:p);
+      el.updateNowPlaying();
+    });
+    const callsBefore=calls.length;
+    await shuf.click();
+    for(let i=0;i<50&&!calls.slice(callsBefore).some(c=>c.path.endsWith('/outputs/command')&&c.body?.action==='shuffle');i++) await page.waitForTimeout(10);
+    await page.waitForFunction(()=>!document.querySelector('yandex-music-chaos-panel')._refreshing);
+    const shufCall=calls.slice(callsBefore).find(c=>c.path.endsWith('/outputs/command')&&c.body?.action==='shuffle');
+    assert.ok(shufCall&&shufCall.body.enabled===true,'Direct output shuffle command not sent');
+    await page.evaluate(()=>{
+      const el=document.querySelector('yandex-music-chaos-panel');
+      el._radioRevision=(el._radioRevision||0)+1;
+      el._radioSessions[el._selectedPlayerId]={active:true,station:'user:onyourwave',tracks:[],index:-1};
+      el.updateNowPlaying();
+    });
+    assert.equal(await shuf.isDisabled(),true);
   }
   assert.deepEqual(errors,[]);
   if(process.argv.includes('--docs')) {

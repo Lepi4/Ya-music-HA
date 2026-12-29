@@ -566,8 +566,29 @@ class OutputCommandView(_BaseView):
         try:
             service = self.service(request)
             body = await request.json()
-            await service.outputs.command(str(body.get("entity_id", "")), str(body.get("action", "")), body)
-            return _json({"players": _players(service.hass, service), "radio": service.radio.snapshot()})
+            station = str(body.get("entity_id", ""))
+            action = str(body.get("action", ""))
+            await service.outputs.command(station, action, body)
+            payload = {"players": _players(service.hass, service), "radio": service.radio.snapshot()}
+            if action == "shuffle" and (r := service.outputs.routes.get(station)) and not r.radio:
+                payload["queue"] = {"tracks": r.tracks, "index": r.index, "shuffle": r.shuffle, "queue_rev": r.queue_rev}
+            return _json(payload)
+        except Exception as err:
+            return self.error(err)
+
+
+class OutputQueueView(_BaseView):
+    url = f"{API_PREFIX}/outputs/queue"
+    name = f"api:{DOMAIN}:output_queue"
+
+    async def get(self, request):
+        try:
+            service = self.service(request)
+            station = str(request.query.get("station", ""))
+            r = service.outputs.routes.get(station)
+            if r and not r.radio:
+                return _json({"tracks": r.tracks, "index": r.index, "shuffle": r.shuffle, "queue_rev": r.queue_rev})
+            return _json({"tracks": [], "index": -1, "shuffle": False, "queue_rev": 0})
         except Exception as err:
             return self.error(err)
 
@@ -584,18 +605,27 @@ class NativePlayView(_BaseView):
             index = int(body.get("index", 0))
             if not queue or not 0 <= index < len(queue):
                 return _json({"error": "Некорректная очередь"}, 400)
+            shuffle = body.get("shuffle")
+            if shuffle is not None and not isinstance(shuffle, bool):
+                return _json({"error": "shuffle должен быть true или false"}, 400)
+            random_start = bool(body.get("random_start", False))
             available = {p["entity_id"] for p in _players(service.hass, service) if p["is_yandex_station"]}
             targets = _targets(service.hass, body.get("targets"))
             if not targets or any(t not in available for t in targets):
                 return _json({"error": "Выберите Яндекс-колонки"}, 400)
             for target in targets:
                 if target in service.outputs.routes:
-                    await service.outputs.playlist(target, queue, index)
+                    await service.outputs.playlist(target, queue, index, shuffle=shuffle, random_start=random_start)
                 else:
                     await service.radio.control(target, "detach")
                     await _call_media(service.hass, "play_media", [target], {
                         "media_content_id": str(queue[index]["id"]), "media_content_type": "track"})
-            return _json({"players": _players(service.hass, service), "radio": service.radio.snapshot()})
+            queues = {
+                t: {"tracks": r.tracks, "index": r.index, "shuffle": r.shuffle, "queue_rev": r.queue_rev}
+                for t in targets
+                if (r := service.outputs.routes.get(t))
+            }
+            return _json({"players": _players(service.hass, service), "radio": service.radio.snapshot(), "queues": queues})
         except Exception as err:
             return self.error(err)
 
@@ -665,6 +695,7 @@ def register_views(hass: HomeAssistant, service: YandexMusicService) -> None:
         LikeView,
         OutputsView,
         OutputCommandView,
+        OutputQueueView,
         NativePlayView,
         StreamView,
     ):

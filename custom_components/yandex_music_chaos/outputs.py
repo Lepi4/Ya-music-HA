@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import html
 from ipaddress import ip_address
 import logging
+import random
 import time
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -42,6 +43,10 @@ class Output:
     poll_failures: int = 0
     last_playing_pos: float = 0.0
     last_playing_at: float = 0.0
+    original_tracks: list[dict] = field(default_factory=list)
+    order: list[int] = field(default_factory=list)
+    shuffle: bool = False
+    queue_rev: int = 0
 
     @property
     def current(self):
@@ -60,8 +65,10 @@ class DirectOutputs:
 
     async def save_preferences(self):
         if self.preference_store:
-            await self.preference_store.async_save({station: {"source": route.source, "entity_id": route.entity_id}
-                for station, route in self.routes.items()})
+            await self.preference_store.async_save({
+                station: {"source": route.source, "entity_id": route.entity_id, "shuffle": bool(route.shuffle)}
+                for station, route in self.routes.items()
+            })
 
     def restore_preferences(self, saved):
         if not isinstance(saved, dict):
@@ -70,7 +77,24 @@ class DirectOutputs:
             if (isinstance(station, str) and station.startswith("media_player.") and isinstance(item, dict)
                     and isinstance(item.get("source"), str) and isinstance(item.get("entity_id"), str)
                     and item["entity_id"].startswith("media_player.") and item["entity_id"] != station):
-                self.routes[station] = Output(station, item["source"], item["entity_id"])
+                self.routes[station] = Output(
+                    station, item["source"], item["entity_id"], shuffle=bool(item.get("shuffle", False))
+                )
+
+    @staticmethod
+    def _build_order(count: int, current_orig_idx: int | None, shuffle: bool) -> tuple[list[int], int]:
+        if count <= 0:
+            return [], -1
+        valid = current_orig_idx is not None and 0 <= current_orig_idx < count
+        if not shuffle:
+            return list(range(count)), (current_orig_idx if valid else -1)
+        if valid:
+            rest = [i for i in range(count) if i != current_orig_idx]
+            random.shuffle(rest)
+            return [current_orig_idx, *rest], 0
+        order = list(range(count))
+        random.shuffle(order)
+        return order, -1
 
     def receiver_entity(self, entity_id):
         component = self.hass.data.get("entity_components", {}).get("media_player")
@@ -436,7 +460,7 @@ class DirectOutputs:
             route.error = "Включена штатная синхронизация YandexStation. Выберите внешний выход заново в этой панели"
             raise OutputRequestError(route.error)
 
-    async def play(self, route, tracks, index, radio=False):
+    async def play(self, route, tracks, index, radio=False, original_tracks=None, order=None, bump_rev=False):
         self.verify(route)
         # Resolve before replacing the existing queue; failed network requests
         # leave the current stream alone. MP3 is the broadly supported fallback.
@@ -446,8 +470,20 @@ class DirectOutputs:
             url = self.service.local_stream_url(str(track["id"]))
         self.verify(route)
         previous = (route.tracks, route.index, route.radio, route.url, route.observed, route.active,
-                    route.transport_state, route.poll_failures, route.last_playing_pos, route.last_playing_at)
+                    route.transport_state, route.poll_failures, route.last_playing_pos, route.last_playing_at,
+                    route.original_tracks, route.order, route.queue_rev)
         route.tracks, route.index, route.radio, route.url = tracks, index, radio, url
+        if radio:
+            route.original_tracks = []
+            route.order = []
+        elif original_tracks is not None:
+            route.original_tracks = list(original_tracks)
+            route.order = list(order) if order is not None else list(range(len(original_tracks)))
+        elif not route.original_tracks:
+            route.original_tracks = list(tracks)
+            route.order = list(range(len(tracks)))
+        if bump_rev:
+            route.queue_rev += 1
         route.observed, route.active, route.error = False, True, None
         route.transport_state = None
         route.poll_failures = 0
@@ -466,17 +502,24 @@ class DirectOutputs:
                                                 "artist": track.get("artists", "")}})
         except Exception:
             (route.tracks, route.index, route.radio, route.url, route.observed, route.active,
-             route.transport_state, route.poll_failures, route.last_playing_pos, route.last_playing_at) = previous
+             route.transport_state, route.poll_failures, route.last_playing_pos, route.last_playing_at,
+             route.original_tracks, route.order, route.queue_rev) = previous
             route.error = "Не удалось отправить трек внешнему плееру"
             raise
 
-    async def playlist(self, station, tracks, index):
+    async def playlist(self, station, tracks, index, shuffle=None, random_start=False):
         async with self.lock(station):
             await self.service.radio.control_locked(station, "detach")
             route = self.routes.get(station)
             if not route:
                 raise YandexMusicError("Прямой внешний source не выбран")
-            await self.play(route, tracks, index)
+            use_shuffle = route.shuffle if shuffle is None else bool(shuffle)
+            original = list(tracks)
+            start_idx = random.randrange(len(original)) if (use_shuffle and random_start and len(original) > 1) else index
+            order, play_index = self._build_order(len(original), start_idx, use_shuffle)
+            play_tracks = [original[i] for i in order]
+            await self.play(route, play_tracks, play_index, original_tracks=original, order=order, bump_rev=True)
+            route.shuffle = use_shuffle
 
     async def play_radio(self, station, track):
         route = self.routes.get(station)
@@ -506,6 +549,39 @@ class DirectOutputs:
             route = self.routes.get(station)
             if not route:
                 raise YandexMusicError("Прямой внешний source не выбран")
+            if action == "shuffle":
+                if route.radio:
+                    raise OutputRequestError("Перемешивание недоступно для Моей волны")
+                if "enabled" in body and body["enabled"] is not None:
+                    if not isinstance(body["enabled"], bool):
+                        raise OutputRequestError("Параметр enabled должен быть true или false")
+                    enabled = body["enabled"]
+                else:
+                    enabled = not route.shuffle
+                route.shuffle = enabled
+                if route.tracks:
+                    if not route.original_tracks or len(route.order) != len(route.tracks):
+                        route.original_tracks = list(route.tracks)
+                        route.order = list(range(len(route.tracks)))
+                    orig_idx = route.order[route.index] if 0 <= route.index < len(route.order) else None
+                    order, new_idx = self._build_order(len(route.original_tracks), orig_idx, enabled)
+                    route.order = order
+                    route.tracks = [route.original_tracks[i] for i in order]
+                    route.index = new_idx
+                route.queue_rev += 1
+                await self.save_preferences()
+                return
+            if action == "select":
+                if route.radio:
+                    raise OutputRequestError("Для Моей волны выбор трека выполняется через управление волной")
+                try:
+                    target = int(body.get("index", -1))
+                except (TypeError, ValueError) as err:
+                    raise OutputRequestError("Трек отсутствует в очереди") from err
+                if not 0 <= target < len(route.tracks):
+                    raise OutputRequestError("Трек отсутствует в очереди")
+                await self.play(route, route.tracks, target)
+                return
             if route.radio and action in ("next", "previous"):
                 await self.service.radio.control_locked(station, action)
                 return
@@ -514,9 +590,13 @@ class DirectOutputs:
                 await self.play(route, route.tracks, route.index)
                 return
             if action in ("next", "previous"):
-                target = route.index + (1 if action == "next" else -1)
-                if not 0 <= target < len(route.tracks):
+                if not route.tracks:
                     return
+                target = (
+                    (0 if action == "next" else len(route.tracks) - 1)
+                    if route.index < 0
+                    else (route.index + (1 if action == "next" else -1)) % len(route.tracks)
+                )
                 await self.play(route, route.tracks, target)
                 return
             if self.is_heos(route.entity_id) and action in ("play", "pause", "toggle"):
@@ -620,6 +700,7 @@ class DirectOutputs:
                 "position_updated_at": datetime.now(timezone.utc).isoformat(),
                 "duration": (track or {}).get("duration") if pending and not owned else attrs.get("media_duration") or (track or {}).get("duration"),
                 "volume": attrs.get("volume_level"), "muted": attrs.get("is_volume_muted"),
+                "shuffle": route.shuffle, "queue_rev": route.queue_rev, "queue_index": route.index,
                 "output_error": error}
 
     async def handle_event(self, event):
@@ -683,11 +764,26 @@ class DirectOutputs:
             if route.radio:
                 await self.radio_event(route, old, new, ended=True, played_seconds=min(max(pos_old, pos_est), duration))
             else:
-                if route.index + 1 >= len(route.tracks):
+                if not route.tracks:
                     route.active = False
                 else:
+                    next_index = route.index + 1
                     try:
-                        await self.play(route, route.tracks, route.index + 1)
+                        if next_index >= len(route.tracks):
+                            if route.shuffle and len(route.original_tracks) > 1:
+                                last_orig = route.order[route.index] if 0 <= route.index < len(route.order) else None
+                                order, _ = self._build_order(len(route.original_tracks), None, True)
+                                if last_orig is not None and order[0] == last_orig:
+                                    order[0], order[1] = order[1], order[0]
+                                play_tracks = [route.original_tracks[i] for i in order]
+                                await self.play(
+                                    route, play_tracks, 0,
+                                    original_tracks=route.original_tracks, order=order, bump_rev=True,
+                                )
+                            else:
+                                await self.play(route, route.tracks, 0)
+                        else:
+                            await self.play(route, route.tracks, next_index)
                     except Exception:
                         route.active = False
                         route.error = "Не удалось продолжить очередь внешнего плеера"
